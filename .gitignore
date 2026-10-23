@@ -1,0 +1,3 @@
+bin/
+*.exe
+/third_party/kaiju-build/

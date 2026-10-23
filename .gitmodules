@@ -1,0 +1,4 @@
+[submodule "third_party/kaiju"]
+	path = third_party/kaiju
+	url = https://github.com/KaijuEngine/kaiju
+	shallow = true

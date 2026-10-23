@@ -1,0 +1,79 @@
+# Builds the Chess in Kaiju desktop client.
+#
+# Kaiju is a framework you build *inside*, not a library you import: a game is
+# Go code placed in Kaiju's own src/ module. This script copies our client
+# files into the pinned Kaiju checkout (third_party/kaiju), builds there, and
+# puts the result in bin/client/. See docs/BUILD.md for the full walkthrough.
+#
+# Usage:  powershell -ExecutionPolicy Bypass -File scripts/build-client.ps1
+
+$ErrorActionPreference = "Stop"
+$root   = Split-Path -Parent $PSScriptRoot
+$kaiju  = Join-Path $root "third_party/kaiju"
+$src    = Join-Path $kaiju "src"
+$out    = Join-Path $root "bin/client"
+
+# 1. Prerequisites. Fail early with a clear message instead of a cgo error later.
+if (-not (Test-Path (Join-Path $src "go.mod"))) {
+    throw "Kaiju checkout missing. Run: git submodule update --init --recursive"
+}
+$goVer = (go env GOVERSION) -replace '^go', ''
+if ([version]($goVer -replace '[^0-9.].*$', '') -lt [version]"1.26") {
+    throw "Kaiju needs Go 1.26 or newer; found go$goVer. Install from https://go.dev/dl/"
+}
+if ((go env GOARCH) -ne "amd64" -and $IsWindows -ne $false) {
+    Write-Warning "GOARCH is $(go env GOARCH); Kaiju on Windows expects amd64."
+}
+if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+    throw "gcc not found. Install mingw64 and add its bin folder (e.g. C:\mingw64\bin) to PATH."
+}
+
+# 2. Overlay our client into Kaiju's src. main.test.go is Kaiju's demo game;
+#    it defines getGame() too, so it is moved aside while we build.
+$demo = Join-Path $src "main.test.go"
+$demoBackup = "$demo.disabled"
+if (Test-Path $demo) { Move-Item -Force $demo $demoBackup }
+$copied = @()
+try {
+    foreach ($f in "chess_game.go", "logic.go", "netclient.go") {
+        $dst = Join-Path $src "chess_$f"
+        Copy-Item -Force (Join-Path $root "client/kaiju/$f") $dst
+        $copied += $dst
+    }
+
+    # 3. Build. CGO is required (Vulkan, audio, physics). The `kaiju` tag
+    #    selects chess_game.go and drops our stand-alone stub.
+    New-Item -ItemType Directory -Force $out | Out-Null
+    $env:CGO_ENABLED = "1"
+    Push-Location $src
+    try {
+        go build -tags kaiju -o (Join-Path $out "chess-kaiju.exe") .
+        if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+    } finally { Pop-Location }
+} finally {
+    # Leave the submodule exactly as we found it.
+    Remove-Item -Force $copied -ErrorAction SilentlyContinue
+    if (Test-Path $demoBackup) { Move-Item -Force $demoBackup $demo }
+}
+
+# 4. Content. Kaiju's stock assets (shaders, materials, square.png) plus our
+#    board scan, flattened into game_content/ next to the exe. Re-copied on
+#    every build so it never goes stale after a Kaiju update.
+$content = Join-Path $out "game_content"
+New-Item -ItemType Directory -Force $content | Out-Null
+& {
+    $stock = Join-Path $src "editor/editor_embedded_content/editor_content"
+    # Same selection as Kaiju's main.test.go: skip the editor-only folder and shader sources.
+    $stockFull = (Resolve-Path $stock).Path
+    Get-ChildItem -Recurse -File $stockFull |
+        Where-Object {
+            $rel = $_.FullName.Substring($stockFull.Length).TrimStart('\', '/')
+            $rel -notmatch '^editor[\\/]' -and $rel -notmatch 'renderer[\\/]src'
+        } |
+        ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $content $_.Name) }
+}
+Copy-Item -Force (Join-Path $root "source/Polycam auto shoot .glb") (Join-Path $content "board_scan.glb")
+
+Write-Host "Built $out\chess-kaiju.exe"
+Write-Host "Run it from that folder (it reads game_content/ relative to the working directory):"
+Write-Host "  cd bin\client; .\chess-kaiju.exe"

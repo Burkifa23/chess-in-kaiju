@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"reflect"
-	"strings"
 	"time"
 
 	"kaijuengine.com/bootstrap"
@@ -20,7 +20,6 @@ import (
 	"kaijuengine.com/platform/hid"
 	"kaijuengine.com/registry/shader_data_registry"
 	"kaijuengine.com/rendering"
-	"kaijuengine.com/rendering/loaders"
 	"kaijuengine.com/rendering/textures"
 )
 
@@ -28,10 +27,10 @@ import (
 // with its origin at the board centre; tune these by eye if it looks off.
 const (
 	scanFile  = "board_scan.glb"
-	scanScale = 20.0  // 0.4 m * 20 = 8 world units, the size of the play board
-	scanX     = -11.0 // placed beside the play board, not under it (its pieces are baked in)
-	scanZ     = 0.0
-	scanRotY  = 0.0 // degrees
+	scanScale = 20.0 // 0.4 m * 20 = 8 world units, the size of the play board
+	scanX     = 0.0
+	scanZ     = -11.0 // behind the play board, not under it (its pieces are baked in)
+	scanRotY  = -90.0 // degrees: turns the scan's white side toward the camera
 )
 
 const gameContentPath = "game_content"
@@ -42,6 +41,7 @@ var (
 	selectColor = matrix.NewColor(0.95, 0.85, 0.20, 1)
 	targetColor = matrix.NewColor(0.35, 0.75, 0.35, 1)
 	lastColor   = matrix.NewColor(0.80, 0.65, 0.35, 1)
+	hintColor   = matrix.NewColor(0.35, 0.55, 0.90, 1)
 	whitePiece  = matrix.NewColor(0.95, 0.92, 0.85, 1)
 	blackPiece  = matrix.NewColor(0.13, 0.11, 0.10, 1)
 )
@@ -85,7 +85,10 @@ type Game struct {
 	state    Msg
 	received time.Time
 	notice   string
-	shown    string // last window title, so SetTitle only runs on change
+	shown    string   // last window title, so SetTitle only runs on change
+	keys     chan int // key presses, from the input callback to update
+	hint     string   // best move from the last analysis, highlighted until the position changes
+	resignAt time.Time
 }
 
 func (Game) PluginRegistry() []reflect.Type { return nil }
@@ -120,8 +123,23 @@ func (g *Game) Launch(host *engine.Host) {
 	host.Cameras.Primary.Camera.SetPositionAndLookAt(matrix.NewVec3(0, 9, 9), matrix.NewVec3(0, 0, 0.5))
 
 	g.net = NewClient(envOr("KAIJU_CHESS_ADDR", "127.0.0.1:7777"))
+	g.net.TokenFile = "session.token" // so a restarted client rejoins its game
+	if exe, err := os.Executable(); err == nil {
+		g.net.TokenFile = filepath.Join(filepath.Dir(exe), "session.token") // next to the exe, wherever it is run from
+	}
 	go g.net.Run()
 	host.OnClose.Add(g.net.Stop)
+	// A tap shorter than a frame is stored as PressedAndReleased, which
+	// Keyboard.KeyDown never reports; the callback sees every press.
+	g.keys = make(chan int, 32)
+	host.Window.Keyboard.AddKeyCallback(func(key int, st hid.KeyState) {
+		if st == hid.KeyStateDown || st == hid.KeyStatePressedAndReleased {
+			select {
+			case g.keys <- key:
+			default: // a burst of 32 unread presses: drop the rest
+			}
+		}
+	})
 	host.Updater.AddUpdate(g.update)
 	g.notice = "press A to play the AI, P to find a human opponent"
 	g.render()
@@ -142,27 +160,40 @@ func (g *Game) newEntity(mesh *rendering.Mesh, tex *rendering.Texture, sd **shad
 	return e
 }
 
-// loadScan draws the Polycam scan as static scenery. A missing or broken
-// scan is logged and skipped; the game is playable without it.
+// loadScan draws the Polycam scan as static scenery. It is read with our own
+// GLB reader (glb.go) because Kaiju's loader requires vertex normals and the
+// scan has none. A missing or broken scan is logged and skipped; the game is
+// playable without it.
 func (g *Game) loadScan() {
-	res, err := loaders.GLTF(scanFile, g.host.AssetDatabase())
-	if err != nil || len(res.Meshes) == 0 {
+	data, err := os.ReadFile(filepath.Join(gameContentPath, scanFile))
+	if err != nil {
+		slog.Warn("board scan not found", "file", scanFile, "err", err)
+		return
+	}
+	scan, err := LoadScan(data)
+	if err != nil {
 		slog.Warn("board scan not loaded", "file", scanFile, "err", err)
 		return
 	}
-	m := res.Meshes[0]
-	tex := g.tex
-	for kind, key := range m.Textures {
-		k := strings.ToLower(kind)
-		if data, ok := res.TextureBytes[key]; ok && (strings.Contains(k, "base") || strings.Contains(k, "diffuse") || strings.Contains(k, "albedo")) {
-			if t, err := g.host.TextureCache().InsertImageTexture(key, data, textures.TextureFilterLinear); err == nil {
-				tex = t
-			} else {
-				slog.Warn("scan texture not decoded", "err", err)
-			}
+	verts := make([]rendering.Vertex, len(scan.Pos))
+	for i := range verts {
+		p, n, uv := scan.Pos[i], scan.Normal[i], scan.UV[i]
+		verts[i] = rendering.Vertex{
+			Position: matrix.NewVec3(p[0], p[1], p[2]),
+			Normal:   matrix.NewVec3(n[0], n[1], n[2]),
+			UV0:      matrix.NewVec2(uv[0], uv[1]),
+			Color:    matrix.ColorWhite(),
 		}
 	}
-	mesh := g.host.MeshCache().Mesh("board_scan", m.Verts, m.Indexes)
+	tex := g.tex
+	if scan.BaseColor != nil {
+		if t, err := g.host.TextureCache().InsertImageTexture("board_scan_albedo", scan.BaseColor, textures.TextureFilterLinear); err == nil {
+			tex = t
+		} else {
+			slog.Warn("scan texture not decoded", "err", err)
+		}
+	}
+	mesh := g.host.MeshCache().Mesh("board_scan", verts, scan.Index)
 	g.host.MeshCache().AddMesh(mesh)
 	var sd *shader_data_registry.ShaderDataStandard
 	e := g.newEntity(mesh, tex, &sd)
@@ -185,7 +216,10 @@ func (g *Game) update(float64) {
 	g.input()
 	if t := g.title(); t != g.shown {
 		g.shown = t
-		g.host.Window.SetTitle(t)
+		// Updates run on worker threads, and SetTitle (Win32 SetWindowText)
+		// waits on the window thread, which is itself waiting for the
+		// updates to finish: calling it here deadlocks. Hand it over.
+		g.host.RunOnMainThread(func() { g.host.Window.SetTitle(t) })
 	}
 }
 
@@ -200,10 +234,14 @@ func (g *Game) reset(notice string) {
 func (g *Game) receive(m Msg) {
 	switch m.T {
 	case "welcome":
+		g.notice = ""
+		if g.color == "" {
+			g.notice = "press A to play the AI, P to find a human opponent"
+		}
 		if g.queued != "" && g.color == "" { // reconnected while waiting in the queue
 			g.net.Send(Msg{T: "queue", Mode: g.queued, TC: g.tc})
+			g.notice = "waiting for an opponent..."
 		}
-		g.notice = ""
 	case "session_lost":
 		g.reset("the server lost our game (restart?). A = AI, P = human")
 	case "offline":
@@ -212,6 +250,14 @@ func (g *Game) receive(m Msg) {
 		g.notice = "waiting for an opponent..."
 	case "start":
 		g.color, g.notice = m.Color, ""
+	case "analysis":
+		g.hint = m.UCI
+		if m.Mate != 0 {
+			g.notice = fmt.Sprintf("hint: %s (mate in %d)", m.UCI, m.Mate)
+		} else {
+			g.notice = fmt.Sprintf("hint: %s (%+.2f, depth %d)", m.UCI, float64(m.Score)/100, m.Depth)
+		}
+		g.render()
 	case "error":
 		if m.Msg == "not in a game" {
 			g.reset("that game is over. A = AI, P = human")
@@ -221,6 +267,9 @@ func (g *Game) receive(m Msg) {
 	case "state":
 		if m.Err != "" {
 			g.notice = m.Err
+		}
+		if m.FEN != g.state.FEN {
+			g.hint = ""
 		}
 		g.state, g.received = m, time.Now()
 		if m.Status != "playing" {
@@ -241,22 +290,18 @@ func (g *Game) myTurn() bool {
 }
 
 func (g *Game) input() {
-	kb, mouse := &g.host.Window.Keyboard, &g.host.Window.Mouse
-	switch {
-	case kb.KeyDown(hid.KeyboardKeyA) && g.color == "":
-		g.queue("ai")
-	case kb.KeyDown(hid.KeyboardKeyP) && g.color == "":
-		g.queue("pvp")
-	case kb.KeyDown(hid.KeyboardKeyR) && g.color != "":
-		g.net.Send(Msg{T: "resign"})
-	case kb.KeyDown(hid.KeyboardKeyD) && g.color != "":
-		if g.state.DrawOffer != "" && g.state.DrawOffer != g.color {
-			g.net.Send(Msg{T: "draw_accept"})
-		} else {
-			g.net.Send(Msg{T: "draw_offer"})
+	for drained := false; !drained; {
+		select {
+		case k := <-g.keys:
+			g.key(k)
+		default:
+			drained = true
 		}
 	}
-	if !mouse.Pressed(hid.MouseButtonLeft) || !g.myTurn() {
+	mouse := &g.host.Window.Mouse
+	// Act on release: a click shorter than a frame overwrites Press with
+	// Release before update sees it, but Release always lasts a frame.
+	if !mouse.Released(hid.MouseButtonLeft) || !g.myTurn() {
 		return
 	}
 	// Same cursor convention as Kaiju's editor camera for a full-window view
@@ -275,6 +320,32 @@ func (g *Game) input() {
 	g.render()
 }
 
+func (g *Game) key(k int) {
+	switch {
+	case k == hid.KeyboardKeyA && g.color == "":
+		g.queue("ai")
+	case k == hid.KeyboardKeyP && g.color == "":
+		g.queue("pvp")
+	case k == hid.KeyboardKeyR && g.color != "":
+		if time.Since(g.resignAt) < 3*time.Second { // second press confirms
+			g.net.Send(Msg{T: "resign"})
+			g.resignAt = time.Time{}
+		} else {
+			g.resignAt = time.Now()
+			g.notice = "press R again within 3 s to resign"
+		}
+	case k == hid.KeyboardKeyH && g.state.Status == "playing":
+		g.notice = "thinking..."
+		g.net.Send(Msg{T: "analyze", MS: 1500})
+	case k == hid.KeyboardKeyD && g.color != "":
+		if g.state.DrawOffer != "" && g.state.DrawOffer != g.color {
+			g.net.Send(Msg{T: "draw_accept"})
+		} else {
+			g.net.Send(Msg{T: "draw_offer"})
+		}
+	}
+}
+
 func (g *Game) queue(mode string) {
 	g.queued = mode
 	g.notice = "joining..."
@@ -289,6 +360,11 @@ func (g *Game) render() {
 	targets := map[int]bool{}
 	for _, t := range g.sel.Targets() {
 		targets[t] = true
+	}
+	hint := map[int]bool{}
+	if len(g.hint) >= 4 {
+		hint[int(g.hint[1]-'1')*8+int(g.hint[0]-'a')] = true
+		hint[int(g.hint[3]-'1')*8+int(g.hint[2]-'a')] = true
 	}
 	last := map[int]bool{}
 	if l := g.state.Last; len(l) >= 4 {
@@ -311,6 +387,8 @@ func (g *Game) render() {
 			c = selectColor
 		case targets[board]:
 			c = targetColor
+		case hint[board]:
+			c = hintColor
 		case last[board]:
 			c = lastColor
 		}
@@ -376,7 +454,7 @@ func (g *Game) title() string {
 	}
 	w, b := s.WhiteMs, s.BlackMs
 	if s.Status == "playing" { // interpolate the running clock between server updates
-		el := time.Since(g.received).Milliseconds()
+		el := max(time.Since(g.received).Milliseconds()-s.DelayMs, 0) // the delay is free
 		if s.Turn == 0 {
 			w = max(w-el, 0)
 		} else {
@@ -394,8 +472,12 @@ func (g *Game) title() string {
 	if s.DrawOffer != "" && s.DrawOffer != g.color {
 		draw = " | draw offered: D to accept"
 	}
-	return fmt.Sprintf("Chess in Kaiju | you: %s | white %s  black %s | %s%s | %s",
-		orDash(g.color), clock(w), clock(b), turn, draw, g.notice)
+	delay := ""
+	if s.DelayMs > 0 {
+		delay = fmt.Sprintf(" (%ds delay)", s.DelayMs/1000)
+	}
+	return fmt.Sprintf("Chess in Kaiju | you: %s | white %s  black %s%s | %s%s | %s",
+		orDash(g.color), clock(w), clock(b), delay, turn, draw, g.notice)
 }
 
 func clock(ms int64) string { return fmt.Sprintf("%d:%02d", ms/60000, ms/1000%60) }

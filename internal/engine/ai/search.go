@@ -58,6 +58,61 @@ func Put(s *Searcher) { pool.Put(s) }
 // history holds the hashes of earlier positions in the game (oldest first)
 // so the engine can see repetitions. p is restored before returning.
 func (s *Searcher) Search(ctx context.Context, p *engine.Position, maxDepth int, history []uint64) engine.Move {
+	best, _, _ := s.run(ctx, p, maxDepth, history)
+	return best
+}
+
+// Result is an analysis of a position, scored for the side to move.
+type Result struct {
+	Best    engine.Move
+	ScoreCP int           // centipawns; meaningless when Mate != 0
+	Mate    int           // >0: side to move mates in Mate moves; <0: is mated in -Mate
+	Depth   int           // last fully searched depth
+	PV      []engine.Move // principal variation, starting with Best
+}
+
+// Analyze is Search plus the evaluation and the expected line of play.
+func (s *Searcher) Analyze(ctx context.Context, p *engine.Position, maxDepth int, history []uint64) Result {
+	best, score, depth := s.run(ctx, p, maxDepth, history)
+	r := Result{Best: best, ScoreCP: score, Depth: depth}
+	switch {
+	case score >= mate-maxPly:
+		r.Mate = (mate - score + 1) / 2
+	case score <= -mate+maxPly:
+		r.Mate = -(mate + score) / 2
+	}
+	r.PV = s.pv(p, best, depth)
+	return r
+}
+
+// pv follows transposition-table moves from the root, checking each is legal.
+func (s *Searcher) pv(p *engine.Position, best engine.Move, depth int) []engine.Move {
+	var line []engine.Move
+	var undo []engine.Undo
+	for m := best; m != 0 && len(line) < max(depth, 1); {
+		var ml engine.MoveList
+		p.GenerateLegal(&ml)
+		legal := false
+		for _, l := range ml.Moves() {
+			legal = legal || l == m
+		}
+		if !legal {
+			break
+		}
+		line = append(line, m)
+		undo = append(undo, p.MakeMove(m))
+		m = 0
+		if e := &s.tt[p.Hash()%ttSize]; e.key == p.Hash() {
+			m = e.move
+		}
+	}
+	for i := len(line) - 1; i >= 0; i-- {
+		p.UnmakeMove(line[i], undo[i])
+	}
+	return line
+}
+
+func (s *Searcher) run(ctx context.Context, p *engine.Position, maxDepth int, history []uint64) (best engine.Move, score, depth int) {
 	s.ctx, s.stop, s.nodes = ctx, false, 0
 	if len(history) > maxHist {
 		history = history[len(history)-maxHist:]
@@ -68,14 +123,13 @@ func (s *Searcher) Search(ctx context.Context, p *engine.Position, maxDepth int,
 		maxDepth = maxPly - 1
 	}
 
-	var best engine.Move
-	for depth := 1; depth <= maxDepth; depth++ {
-		s.negamax(p, depth, 0, -infinity, infinity)
-		if s.stop && depth > 1 {
+	for d := 1; d <= maxDepth; d++ {
+		sc := s.negamax(p, d, 0, -infinity, infinity)
+		if s.stop && d > 1 {
 			break // incomplete iteration: keep the last finished one
 		}
 		if e := &s.tt[p.Hash()%ttSize]; e.key == p.Hash() && e.move != 0 {
-			best = e.move
+			best, score, depth = e.move, sc, d
 		}
 		if s.stop {
 			break
@@ -88,7 +142,7 @@ func (s *Searcher) Search(ctx context.Context, p *engine.Position, maxDepth int,
 			best = s.moves[0].At(0)
 		}
 	}
-	return best
+	return best, score, depth
 }
 
 func (s *Searcher) checkStop() {

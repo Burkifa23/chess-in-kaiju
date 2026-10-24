@@ -35,9 +35,11 @@ $demoBackup = "$demo.disabled"
 if (Test-Path $demo) { Move-Item -Force $demo $demoBackup }
 $copied = @()
 try {
-    foreach ($f in "chess_game.go", "logic.go", "netclient.go") {
-        $dst = Join-Path $src "chess_$f"
-        Copy-Item -Force (Join-Path $root "client/kaiju/$f") $dst
+    # Every client source file except tests and the stand-alone stub.
+    foreach ($f in Get-ChildItem (Join-Path $root "client/kaiju/*.go")) {
+        if ($f.Name -like "*_test.go" -or $f.Name -eq "stub.go") { continue }
+        $dst = Join-Path $src ("chess_" + $f.Name)
+        Copy-Item -Force $f.FullName $dst
         $copied += $dst
     }
 

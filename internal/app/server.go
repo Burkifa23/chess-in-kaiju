@@ -7,18 +7,22 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"chessinkaiju/internal/engine"
+	"chessinkaiju/internal/engine/ai"
 	"chessinkaiju/internal/match"
 	"chessinkaiju/internal/network"
+	"chessinkaiju/internal/store"
 )
 
 type Config struct {
-	AIDepth int // 0 = match default
+	AIDepth  int            // 0 = match default
+	Observer match.Observer // plugins and persistence; nil = none
 }
 
 // DefaultGCPercent is the server's GOGC. The live heap is small (~85 MB at
@@ -33,18 +37,31 @@ type Server struct {
 	mu       sync.Mutex
 	sessions map[string]*session
 	waiting  map[match.TimeControl]*session
+	rooms    sync.WaitGroup
+	analyses chan struct{} // server-wide analysis budget, so hints can't starve AI games
+	closing  bool          // set by Wait: no new rooms during shutdown
 }
 
 type session struct {
-	token  string
-	room   *match.Room
-	seat   engine.Color
-	peer   *network.Peer    // current connection, nil while offline
-	states chan match.State // current connection's inbox from the room
+	token     string
+	room      *match.Room
+	seat      engine.Color
+	peer      *network.Peer    // current connection, nil while offline
+	states    chan match.State // current connection's inbox from the room
+	fen       string           // latest position seen, for "analyze" without a fen
+	analyzing bool             // one analysis in flight per session
+	vsHuman   bool             // the current room's opponent is a person: no engine help
 }
 
 func New(cfg Config) *Server {
-	return &Server{cfg: cfg, sessions: map[string]*session{}, waiting: map[match.TimeControl]*session{}}
+	return &Server{
+		cfg:      cfg,
+		sessions: map[string]*session{},
+		waiting:  map[match.TimeControl]*session{},
+		// A quarter of the search slots (at least one) may analyse at once;
+		// the rest stay free for AI games, whose clocks are running.
+		analyses: make(chan struct{}, max(1, ai.SlotCap()/4)),
+	}
 }
 
 // HandlePeer serves one connection until it closes. The first message must be hello.
@@ -76,8 +93,11 @@ func (s *Server) HandlePeer(ctx context.Context, p *network.Peer) {
 	}
 
 	p.Write(network.Msg{T: "welcome", Token: sess.token})
-	if room != nil {
-		room.Do(match.Action{Kind: match.Join, Seat: seat, Out: states}) // reconnect: room resends full state
+	if room != nil && !isDone(room) {
+		// Rejoin: a restarted client knows only its token, so say again
+		// which side it plays; the room then resends the full state.
+		p.Write(network.Msg{T: "start", Color: [2]string{"white", "black"}[seat]})
+		room.Do(match.Action{Kind: match.Join, Seat: seat, Out: states})
 	}
 
 	for {
@@ -88,6 +108,9 @@ func (s *Server) HandlePeer(ctx context.Context, p *network.Peer) {
 			}
 			s.handle(ctx, sess, p, m)
 		case st := <-states:
+			s.mu.Lock()
+			sess.fen = st.FEN
+			s.mu.Unlock()
 			p.Write(network.Msg{T: "state", State: &st})
 		case <-ctx.Done():
 			return
@@ -100,6 +123,9 @@ func (s *Server) handle(ctx context.Context, sess *session, p *network.Peer, m n
 	switch m.T {
 	case "queue":
 		s.queue(ctx, sess, p, m)
+		return
+	case "analyze":
+		s.analyze(ctx, sess, p, m)
 		return
 	case "move":
 		kind = match.MoveAction
@@ -147,13 +173,18 @@ func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m ne
 	}
 
 	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		p.Write(errMsg("server is shutting down"))
+		return
+	}
 	if s.busy(sess) {
 		s.mu.Unlock()
 		p.Write(errMsg("already queued or in a game"))
 		return
 	}
 	// ponytail: the human is always white against the AI.
-	cfg, seats := match.Config{TC: tc, AI: [2]bool{false, true}, AIDepth: s.cfg.AIDepth}, [2]*session{sess, nil}
+	cfg, seats := match.Config{TC: tc, AI: [2]bool{false, true}}, [2]*session{sess, nil}
 	if m.Mode == "pvp" {
 		other := s.waiting[tc]
 		if other == nil {
@@ -165,6 +196,12 @@ func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m ne
 		delete(s.waiting, tc)
 		cfg, seats = match.Config{TC: tc}, [2]*session{other, sess} // first in the queue plays white
 	}
+	cfg.ID, cfg.AIDepth, cfg.Observer = newToken(), s.cfg.AIDepth, s.cfg.Observer
+	for c, ss := range seats {
+		if ss != nil {
+			cfg.Seats[c] = ss.token
+		}
+	}
 	room, err := match.New(cfg)
 	if err != nil { // only a bad time control can fail, and ParseTC checked it
 		s.mu.Unlock()
@@ -175,10 +212,11 @@ func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m ne
 	var inboxes [2]chan match.State
 	for c, ss := range seats {
 		if ss != nil {
-			ss.room, ss.seat = room, engine.Color(c)
+			ss.room, ss.seat, ss.vsHuman = room, engine.Color(c), !cfg.AI[c^1]
 			peers[c], inboxes[c] = ss.peer, ss.states
 		}
 	}
+	s.rooms.Add(1) // under the lock that Wait takes, so shutdown can't miss this room
 	s.mu.Unlock()
 
 	for c, pp := range peers {
@@ -189,15 +227,84 @@ func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m ne
 			}
 		}
 	}
-	go func() {
-		room.Run(ctx)
-		s.roomDone(room, seats)
-	}()
+	s.run(ctx, room, seats)
 	for c, in := range inboxes {
 		if in != nil {
 			room.Do(match.Action{Kind: match.Join, Seat: engine.Color(c), Out: in})
 		}
 	}
+}
+
+// analyze runs the AI on a position (the given fen, or the session's current
+// game) and replies with the best move, score and line. It shares the AI slot
+// pool with AI games and allows one request in flight per session.
+func (s *Server) analyze(ctx context.Context, sess *session, p *network.Peer, m network.Msg) {
+	s.mu.Lock()
+	fen := sess.fen
+	if m.State != nil && m.FEN != "" {
+		fen = m.FEN
+	}
+	// Engine help against a person is cheating, whatever position is asked about.
+	cheating := sess.room != nil && !isDone(sess.room) && sess.vsHuman
+	busy := sess.analyzing
+	if fen != "" && !busy && !cheating {
+		sess.analyzing = true
+	}
+	s.mu.Unlock()
+	switch {
+	case cheating:
+		p.Write(errMsg("no analysis during a game against a person"))
+		return
+	case busy:
+		p.Write(errMsg("analysis already running"))
+		return
+	case fen == "":
+		p.Write(errMsg("analyze needs a fen or a game in progress"))
+		return
+	}
+	select {
+	case s.analyses <- struct{}{}:
+	default:
+		s.mu.Lock()
+		sess.analyzing = false
+		s.mu.Unlock()
+		p.Write(errMsg("analysis busy, try again"))
+		return
+	}
+	done := func() {
+		<-s.analyses
+		s.mu.Lock()
+		sess.analyzing = false
+		s.mu.Unlock()
+	}
+	pos, err := engine.ParseFEN(fen)
+	if err == nil && (pos.IsCheckmate() || pos.IsStalemate()) {
+		err = errors.New("game is over in that position")
+	}
+	if err != nil {
+		done()
+		p.Write(errMsg(err.Error()))
+		return
+	}
+	budget := time.Duration(min(max(m.MS, 50), 2000)) * time.Millisecond
+	if m.MS == 0 {
+		budget = time.Second
+	}
+	go func() {
+		defer done()
+		actx, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		var r ai.Result
+		if !ai.WithSlot(actx, func(srch *ai.Searcher) { r = srch.Analyze(actx, pos, 64, nil) }) {
+			p.Write(errMsg("analysis timed out waiting for the engine"))
+			return
+		}
+		reply := network.Msg{T: "analysis", UCI: r.Best.String(), Score: r.ScoreCP, Mate: r.Mate, Depth: r.Depth}
+		for _, mv := range r.PV {
+			reply.PV = append(reply.PV, mv.String())
+		}
+		p.Write(reply)
+	}()
 }
 
 // busy reports whether sess is waiting or in a live game. Caller holds s.mu.
@@ -211,6 +318,56 @@ func (s *Server) busy(sess *session) bool {
 		}
 	}
 	return false
+}
+
+// run starts the room's goroutine. The caller has already done s.rooms.Add(1).
+func (s *Server) run(ctx context.Context, room *match.Room, seats [2]*session) {
+	go func() {
+		defer s.rooms.Done()
+		room.Run(ctx)
+		s.roomDone(room, seats)
+	}()
+}
+
+// Wait blocks until every room has stopped (after ctx is cancelled), so a
+// persistence log can be closed with nothing still writing to it. No new
+// rooms start once Wait has been called.
+func (s *Server) Wait() {
+	s.mu.Lock()
+	s.closing = true // checked under the same lock as rooms.Add in queue
+	s.mu.Unlock()
+	s.rooms.Wait()
+}
+
+// Restore resumes games recovered from the log: each room continues from its
+// last move and clocks, and each player's old token reconnects them. A game
+// that cannot be restored is logged and skipped. It returns how many resumed.
+func (s *Server) Restore(ctx context.Context, games []store.Game) int {
+	n := 0
+	for _, g := range games {
+		cfg := match.Config{
+			ID: g.ID, FEN: g.FEN, TC: g.TC, AI: g.AI, Seats: g.Seats, AIDepth: s.cfg.AIDepth,
+			Observer: s.cfg.Observer, Moves: g.Moves, Remaining: g.Remaining, Restored: true,
+		}
+		room, err := match.New(cfg)
+		if err != nil {
+			slog.Error("cannot restore game; skipping it", "id", g.ID, "err", err)
+			continue
+		}
+		n++
+		var seats [2]*session
+		s.mu.Lock()
+		for c, tok := range g.Seats {
+			if tok != "" && !g.AI[c] {
+				seats[c] = &session{token: tok, room: room, seat: engine.Color(c), vsHuman: !g.AI[c^1]}
+				s.sessions[tok] = seats[c]
+			}
+		}
+		s.rooms.Add(1)
+		s.mu.Unlock()
+		s.run(ctx, room, seats)
+	}
+	return n
 }
 
 func (s *Server) roomDone(room *match.Room, seats [2]*session) {
@@ -250,19 +407,29 @@ func (s *Server) detach(sess *session, states chan match.State) {
 	}
 }
 
-// ParseTC reads "minutes+increment_seconds", e.g. "5+3" or "0.5+0".
+// ParseTC reads "minutes+increment[dDelay]" in seconds, e.g. "5+3",
+// "0.5+0" or "5+0d3" (3 s US delay).
 func ParseTC(s string) (match.TimeControl, error) {
-	bad := errors.New(`tc must look like "5+3": 0 < minutes <= 180, 0 <= increment seconds <= 60`)
-	m, inc, ok := strings.Cut(s, "+")
+	bad := errors.New(`tc must look like "5+3" or "5+0d3": 0 < minutes <= 180, increment and delay 0-60 seconds`)
+	m, rest, ok := strings.Cut(s, "+")
 	if !ok {
 		return match.TimeControl{}, bad
 	}
+	inc, delay, hasDelay := strings.Cut(rest, "d")
 	mins, err1 := strconv.ParseFloat(m, 64)
 	secs, err2 := strconv.Atoi(inc)
-	if err1 != nil || err2 != nil || mins <= 0 || mins > 180 || secs < 0 || secs > 60 {
+	dsecs, err3 := 0, error(nil)
+	if hasDelay {
+		dsecs, err3 = strconv.Atoi(delay)
+	}
+	if err1 != nil || err2 != nil || err3 != nil || mins <= 0 || mins > 180 || secs < 0 || secs > 60 || dsecs < 0 || dsecs > 60 {
 		return match.TimeControl{}, bad
 	}
-	return match.TimeControl{Base: time.Duration(mins * float64(time.Minute)), Inc: time.Duration(secs) * time.Second}, nil
+	return match.TimeControl{
+		Base:  time.Duration(mins * float64(time.Minute)),
+		Inc:   time.Duration(secs) * time.Second,
+		Delay: time.Duration(dsecs) * time.Second,
+	}, nil
 }
 
 func errMsg(s string) network.Msg { return network.Msg{T: "error", Msg: s} }

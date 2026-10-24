@@ -1,14 +1,10 @@
 // Package network moves messages between the server and clients:
-// newline-delimited JSON over TCP, with a ping/pong heartbeat.
-//
-// ponytail: JSON lines over plain TCP. Add WebSocket when a browser client
-// exists, and CBOR if JSON ever shows up in a profile.
+// newline-delimited JSON over TCP, or JSON/CBOR over WebSocket (ws.go),
+// with a ping/pong heartbeat either way.
 package network
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"net"
 	"sync"
 	"time"
@@ -29,6 +25,15 @@ type Msg struct {
 	UCI   string `json:"uci,omitempty"`
 	Msg   string `json:"msg,omitempty"` // error text
 	Color string `json:"color,omitempty"`
+
+	// analyze request (fen in the embedded State; omit it for your current game)
+	// and analysis reply (best move in UCI).
+	MS    int      `json:"ms,omitempty"`       // time budget, capped at 2000
+	Score int      `json:"score_cp,omitempty"` // for the side to move
+	Mate  int      `json:"mate,omitempty"`     // >0 mates in n, <0 mated in n
+	Depth int      `json:"depth,omitempty"`
+	PV    []string `json:"pv,omitempty"`
+
 	*match.State
 }
 
@@ -59,8 +64,11 @@ func (p *Peer) Write(m Msg) bool {
 	}
 }
 
-// Wrap starts the reader and writer goroutines for c.
-func Wrap(ctx context.Context, c net.Conn, hb Heartbeat) *Peer {
+// Wrap starts the reader and writer goroutines for c, speaking JSON lines.
+func Wrap(ctx context.Context, c net.Conn, hb Heartbeat) *Peer { return WrapCodec(ctx, c, hb, JSON) }
+
+// WrapCodec is Wrap with a choice of codec.
+func WrapCodec(ctx context.Context, c net.Conn, hb Heartbeat, codec Codec) *Peer {
 	recv := make(chan Msg, 4)
 	send := make(chan Msg, 8)
 	closed := make(chan struct{})
@@ -72,16 +80,12 @@ func Wrap(ctx context.Context, c net.Conn, hb Heartbeat) *Peer {
 	go func() { // reader
 		defer close(recv)
 		defer shut()
-		sc := bufio.NewScanner(c)
-		sc.Buffer(make([]byte, 512), maxLine)
-		var m Msg // reused: one heap Msg per connection instead of one per line
+		dec := codec.NewDecoder(c)
+		var m Msg // reused: one heap Msg per connection instead of one per message
 		for {
 			c.SetReadDeadline(time.Now().Add(hb.Timeout))
-			if !sc.Scan() {
-				return
-			}
 			m = Msg{}
-			if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			if err := dec.Decode(&m); err != nil {
 				return
 			}
 			if m.T == "pong" {
@@ -99,8 +103,8 @@ func Wrap(ctx context.Context, c net.Conn, hb Heartbeat) *Peer {
 		defer shut()
 		ping := time.NewTicker(hb.Ping)
 		defer ping.Stop()
-		enc := json.NewEncoder(c) // Encode appends the '\n'
-		cur := new(Msg)           // reused so passing it to Encode doesn't allocate per message
+		enc := codec.NewEncoder(c)
+		cur := new(Msg) // reused so passing it to Encode doesn't allocate per message
 		write := func(m Msg) bool {
 			c.SetWriteDeadline(time.Now().Add(hb.Timeout))
 			*cur = m

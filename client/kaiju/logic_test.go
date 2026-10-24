@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -220,4 +222,57 @@ func TestClientDropsSilentServer(t *testing.T) {
 			t.Fatal("silent server never detected")
 		}
 	}
+}
+
+// A restarted client rejoins its game: the token survives in a file.
+func TestClientPersistsToken(t *testing.T) {
+	hellos := make(chan string, 4)
+	addr := fakeServer(t, func(c net.Conn, r *bufio.Reader) {
+		hellos <- readMsg(r).Token
+		c.Write([]byte(`{"t":"welcome","token":"saved1"}` + "\n"))
+		time.Sleep(time.Second)
+	})
+	file := filepath.Join(t.TempDir(), "session.token")
+
+	first := NewClient(addr)
+	first.TokenFile = file
+	go first.Run()
+	if tok := <-hellos; tok != "" {
+		t.Fatalf("first run sent token %q", tok)
+	}
+	waitFor(t, func() bool { b, _ := os.ReadFile(file); return string(b) == "saved1" })
+	first.Stop()
+
+	second := NewClient(addr)
+	second.TokenFile = file
+	go second.Run()
+	defer second.Stop()
+	if tok := <-hellos; tok != "saved1" {
+		t.Fatalf("restarted client sent %q, want the saved token", tok)
+	}
+}
+
+func TestNewTokenReplacesSavedOne(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "session.token")
+	os.WriteFile(file, []byte("old"), 0o600)
+	addr := fakeServer(t, func(c net.Conn, r *bufio.Reader) {
+		readMsg(r)
+		c.Write([]byte(`{"t":"welcome","token":"fresh"}` + "\n"))
+		time.Sleep(time.Second)
+	})
+	cl := NewClient(addr)
+	cl.TokenFile = file
+	go cl.Run()
+	defer cl.Stop()
+	waitFor(t, func() bool { b, _ := os.ReadFile(file); return string(b) == "fresh" })
+}
+
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatal("condition not reached")
 }

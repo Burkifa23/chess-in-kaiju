@@ -6,23 +6,32 @@ package match
 import (
 	"context"
 	"errors"
-	"runtime"
-	"sync/atomic"
 	"time"
 
 	"chessinkaiju/internal/engine"
 	"chessinkaiju/internal/engine/ai"
 )
 
+// TimeControl: Base per player, Fischer increment Inc added after each move,
+// and US delay Delay: the first Delay of every turn is free.
 type TimeControl struct {
-	Base, Inc time.Duration
+	Base, Inc, Delay time.Duration
 }
 
 type Config struct {
-	FEN     string // empty = standard start
-	TC      TimeControl
-	AI      [2]bool // which seats the engine plays
-	AIDepth int     // 0 = default
+	ID       string // for observers; the room itself does not use it
+	FEN      string // empty = standard start
+	TC       TimeControl
+	AI       [2]bool   // which seats the engine plays
+	AIDepth  int       // 0 = default
+	Seats    [2]string // opaque per-seat ids (session tokens), carried for observers
+	Observer Observer  // nil = none
+
+	// Restoring a game after a restart: Moves are replayed from FEN,
+	// Remaining (if non-zero) replaces Base, and Restored suppresses Started.
+	Moves     []string
+	Remaining [2]time.Duration
+	Restored  bool
 }
 
 type ActionKind int
@@ -51,6 +60,7 @@ type State struct {
 	WhiteMs   int64        `json:"white_ms"`
 	BlackMs   int64        `json:"black_ms"`
 	At        int64        `json:"at"` // unix ms when the clocks were read
+	DelayMs   int64        `json:"delay_ms,omitempty"`
 	Legal     []string     `json:"legal"`
 	Last      string       `json:"last,omitempty"`
 	Status    string       `json:"status"` // playing, checkmate, stalemate, threefold, fifty, insufficient, timeout, resign, agreed, aborted
@@ -61,16 +71,6 @@ type State struct {
 
 const defaultAIDepth = 6
 
-// aiSlots caps concurrent AI searches at one per CPU: each holds a ~6 MB
-// Searcher and burns a core. A room waiting for a slot keeps its clock
-// running, so under overload the AI plays faster or loses on time instead of
-// exhausting memory. aiActive/aiPeak exist for the bound test.
-var (
-	aiSlots  = make(chan struct{}, runtime.GOMAXPROCS(0))
-	aiActive atomic.Int32
-	aiPeak   atomic.Int32
-)
-
 type Room struct {
 	cfg     Config
 	actions chan Action
@@ -78,6 +78,7 @@ type Room struct {
 
 	pos       *engine.Position
 	hashes    []uint64 // every position so far, current last
+	moves     []string // UCI history, for observers
 	out       [2]chan<- State
 	remaining [2]time.Duration
 	turnStart time.Time
@@ -104,7 +105,7 @@ func New(cfg Config) (*Room, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Room{
+	r := &Room{
 		cfg:       cfg,
 		actions:   make(chan Action, 16),
 		done:      make(chan struct{}),
@@ -113,7 +114,32 @@ func New(cfg Config) (*Room, error) {
 		remaining: [2]time.Duration{cfg.TC.Base, cfg.TC.Base},
 		status:    "playing",
 		aiMoves:   make(chan engine.Move, 1),
-	}, nil
+	}
+	for _, uci := range cfg.Moves {
+		m, ok := pos.ParseUCI(uci)
+		if !ok {
+			return nil, errors.New("match: illegal move in restored game: " + uci)
+		}
+		pos.MakeMove(m)
+		r.hashes = append(r.hashes, pos.Hash())
+		r.moves = append(r.moves, uci)
+		r.last = uci
+	}
+	for c, d := range cfg.Remaining {
+		if d != 0 {
+			r.remaining[c] = d
+		}
+	}
+	if len(cfg.Moves) > 0 {
+		// A crash between a game's last move and its "end" record: the
+		// replayed position is already over, and Run reports it at once.
+		r.checkEnd(pos.Side() ^ 1)
+	}
+	return r, nil
+}
+
+func (r *Room) view() GameView {
+	return GameView{ID: r.cfg.ID, Config: r.cfg, Moves: r.moves, State: r.snapshot()}
 }
 
 // Do queues an action. It returns false once the room has finished.
@@ -138,11 +164,19 @@ func (r *Room) Done() <-chan struct{} { return r.done }
 func (r *Room) Run(ctx context.Context) {
 	defer close(r.done)
 	r.turnStart = time.Now()
-	flag := time.NewTimer(r.remaining[r.pos.Side()])
+	flag := time.NewTimer(r.remaining[r.pos.Side()] + r.cfg.TC.Delay)
 	defer flag.Stop()
 	defer func() {
 		if r.aiCancel != nil {
 			r.aiCancel()
+		}
+	}()
+	if r.cfg.Observer != nil && !r.cfg.Restored {
+		r.cfg.Observer.Started(r.view())
+	}
+	defer func() {
+		if r.cfg.Observer != nil && r.status != "aborted" { // aborted = server shutdown; the game resumes on restart
+			r.cfg.Observer.Ended(r.view())
 		}
 	}()
 	r.maybeStartAI(ctx)
@@ -187,6 +221,12 @@ func (r *Room) handle(a Action) {
 			r.reject(a.Seat, "illegal move "+a.UCI)
 			return
 		}
+		if r.cfg.Observer != nil {
+			if err := r.cfg.Observer.Validate(r.view(), a.UCI); err != nil {
+				r.reject(a.Seat, err.Error())
+				return
+			}
+		}
 		r.applyMove(m)
 	case Resign:
 		r.finish("resign", winner(a.Seat^1))
@@ -210,7 +250,7 @@ func (r *Room) handle(a Action) {
 
 func (r *Room) applyMove(m engine.Move) {
 	mover := r.pos.Side()
-	r.remaining[mover] -= time.Since(r.turnStart)
+	r.remaining[mover] -= r.charged()
 	if r.remaining[mover] <= 0 { // flag fell before the move arrived
 		r.flagFall()
 		return
@@ -221,10 +261,20 @@ func (r *Room) applyMove(m engine.Move) {
 	r.pos.MakeMove(m)
 	r.last = m.String()
 	r.hashes = append(r.hashes, r.pos.Hash())
+	r.moves = append(r.moves, r.last)
 	if r.drawOffer != 0 && r.drawOffer != int(mover)+1 {
 		r.drawOffer = 0 // moving instead of accepting declines the offer
 	}
 
+	r.checkEnd(mover)
+	if r.cfg.Observer != nil {
+		r.cfg.Observer.Moved(r.view())
+	}
+	r.broadcast()
+}
+
+// checkEnd finishes the game if mover's move ended it.
+func (r *Room) checkEnd(mover engine.Color) {
 	switch {
 	case r.pos.IsCheckmate():
 		r.finish("checkmate", winner(mover))
@@ -237,7 +287,6 @@ func (r *Room) applyMove(m engine.Move) {
 	case r.pos.Halfmove() >= 100:
 		r.finish("fifty", "1/2-1/2")
 	}
-	r.broadcast()
 }
 
 // repetitions counts how often the current position occurred since the last
@@ -280,7 +329,12 @@ func (r *Room) resetTimer(t *time.Timer) {
 	case <-t.C:
 	default:
 	}
-	t.Reset(r.remaining[r.pos.Side()] - time.Since(r.turnStart))
+	t.Reset(r.remaining[r.pos.Side()] + r.cfg.TC.Delay - time.Since(r.turnStart))
+}
+
+// charged is the clock time used so far this turn: elapsed minus the delay.
+func (r *Room) charged() time.Duration {
+	return max(time.Since(r.turnStart)-r.cfg.TC.Delay, 0)
 }
 
 func (r *Room) maybeStartAI(ctx context.Context) {
@@ -299,19 +353,12 @@ func (r *Room) maybeStartAI(ctx context.Context) {
 	depth, out := r.cfg.AIDepth, r.aiMoves
 	go func() {
 		defer cancel()
-		select {
-		case aiSlots <- struct{}{}:
-		case <-ctx.Done():
+		// Waiting for a slot keeps this side's clock running: under overload the
+		// AI plays faster or loses on time instead of exhausting memory.
+		var m engine.Move
+		if !ai.WithSlot(ctx, func(s *ai.Searcher) { m = s.Search(actx, &pos, depth, hist) }) {
 			return
 		}
-		n := aiActive.Add(1)
-		for p := aiPeak.Load(); n > p && !aiPeak.CompareAndSwap(p, n); p = aiPeak.Load() {
-		}
-		s := ai.Get()
-		m := s.Search(actx, &pos, depth, hist) // an already-expired actx still yields a legal move
-		ai.Put(s)
-		aiActive.Add(-1)
-		<-aiSlots
 		if ctx.Err() == nil {
 			out <- m // buffered 1: never blocks, the room reads it or is gone
 		}
@@ -332,7 +379,7 @@ func winner(c engine.Color) string {
 func (r *Room) snapshot() State {
 	rem := r.remaining
 	if r.status == "playing" {
-		rem[r.pos.Side()] -= time.Since(r.turnStart)
+		rem[r.pos.Side()] -= r.charged()
 	}
 	s := State{
 		FEN:     r.pos.FEN(),
@@ -340,6 +387,7 @@ func (r *Room) snapshot() State {
 		WhiteMs: max(rem[engine.White].Milliseconds(), 0),
 		BlackMs: max(rem[engine.Black].Milliseconds(), 0),
 		At:      time.Now().UnixMilli(),
+		DelayMs: r.cfg.TC.Delay.Milliseconds(),
 		Last:    r.last,
 		Status:  r.status,
 		Result:  r.result,

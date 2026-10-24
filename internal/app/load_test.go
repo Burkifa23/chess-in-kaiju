@@ -12,13 +12,16 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"chessinkaiju/internal/network"
+	"chessinkaiju/internal/store"
 )
 
 // TestManyRooms checks the PRD scale target: 5,000 concurrent PvP rooms on
@@ -38,7 +41,13 @@ func TestManyRooms(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	defer debug.SetGCPercent(debug.SetGCPercent(DefaultGCPercent)) // as cmd/kaiju-server runs it
 
-	s := New(Config{})
+	// As deployed: every move also goes through the crash-recovery log.
+	log, _, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	s := New(Config{Observer: log})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -54,12 +63,28 @@ func TestManyRooms(t *testing.T) {
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
-	var moves atomic.Int64 // child prints its running move count once a second
+	// The child prints "moves <total>" and "lat <µs> <µs> ..." (that second's
+	// move round trips) once a second; latencies count only inside the window.
+	var moves atomic.Int64
+	var collecting atomic.Bool
+	var latMu sync.Mutex
+	var lats []int64
 	go func() {
 		sc := bufio.NewScanner(out)
+		sc.Buffer(nil, 16<<20)
 		for sc.Scan() {
-			if n, err := strconv.ParseInt(strings.TrimPrefix(sc.Text(), "moves "), 10, 64); err == nil {
+			f := strings.Fields(sc.Text())
+			switch {
+			case len(f) == 2 && f[0] == "moves":
+				n, _ := strconv.ParseInt(f[1], 10, 64)
 				moves.Store(n)
+			case len(f) > 0 && f[0] == "lat" && collecting.Load():
+				latMu.Lock()
+				for _, v := range f[1:] {
+					n, _ := strconv.ParseInt(v, 10, 64)
+					lats = append(lats, n)
+				}
+				latMu.Unlock()
 			}
 		}
 	}()
@@ -95,10 +120,24 @@ func TestManyRooms(t *testing.T) {
 	}
 	a := nextCycle(cpuSample().cycles)
 	start, m0 := time.Now(), moves.Load()
+	collecting.Store(true)
 	b := nextCycle(a.cycles + periods - 1)
 	window, m1 := time.Since(start).Round(time.Second), moves.Load()
+	collecting.Store(false)
 	cancel()
 	<-childDone
+
+	latMu.Lock()
+	slices.Sort(lats)
+	if len(lats) < rooms {
+		t.Fatalf("only %d latency samples", len(lats))
+	}
+	p50, p99 := time.Duration(lats[len(lats)/2])*time.Microsecond, time.Duration(lats[len(lats)*99/100])*time.Microsecond
+	latMu.Unlock()
+	t.Logf("move round trip over %d samples: p50 %v, p99 %v", len(lats), p50, p99)
+	if p99 > 10*time.Millisecond {
+		t.Errorf("p99 move round trip %v, PRD limit is 10ms locally", p99)
+	}
 
 	// Idle mark workers only run on cores that had nothing else to do, so
 	// runtime/metrics says to subtract them to get the GC cost actually paid.
@@ -133,6 +172,7 @@ func runLoadClients(addr string) {
 	players, _ := strconv.Atoi(os.Getenv("LOAD_PLAYERS"))
 	ctx := context.Background()
 	var moves, started atomic.Int64
+	lat := &latencies{}
 	for i := range players {
 		// A burst of dials overflows the listen backlog (Windows refuses
 		// outright), so retry with backoff like a real client would.
@@ -148,11 +188,32 @@ func runLoadClients(addr string) {
 			fmt.Fprintln(os.Stderr, "dial:", err)
 			os.Exit(1)
 		}
-		go randomPlayer(ctx, c, uint64(i), &moves, &started)
+		go randomPlayer(ctx, c, uint64(i), &moves, &started, lat)
 	}
 	for range time.Tick(time.Second) { // the parent kills us when done
 		fmt.Println("moves", moves.Load())
+		fmt.Println("lat", lat.drain())
 	}
+}
+
+// latencies collects move round-trip times (µs) from all players.
+type latencies struct {
+	mu sync.Mutex
+	us []string
+}
+
+func (l *latencies) add(d time.Duration) {
+	l.mu.Lock()
+	l.us = append(l.us, strconv.FormatInt(d.Microseconds(), 10))
+	l.mu.Unlock()
+}
+
+func (l *latencies) drain() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := strings.Join(l.us, " ")
+	l.us = l.us[:0]
+	return s
 }
 
 type cpuStats struct {
@@ -172,15 +233,20 @@ func cpuSample() cpuStats {
 }
 
 // randomPlayer queues for a 10+0 game and plays random legal moves with a
-// human-like 0.5-1.5 s think time, until ctx ends. Errors just end the player.
-func randomPlayer(ctx context.Context, c net.Conn, seed uint64, moves, started *atomic.Int64) {
+// human-like 0.5-1.5 s think time, until ctx ends. It times each move from
+// send to the state that confirms it. Errors just end the player.
+func randomPlayer(ctx context.Context, c net.Conn, seed uint64, moves, started *atomic.Int64, lat *latencies) {
 	defer c.Close()
 	go func() { <-ctx.Done(); c.Close() }()
 	rng := rand.New(rand.NewPCG(seed, 7))
+	var mu sync.Mutex // guards the encoder (moves go out from timer goroutines) and the pending move
 	enc := json.NewEncoder(c)
+	send := func(m network.Msg) error { mu.Lock(); defer mu.Unlock(); return enc.Encode(m) }
+	var pending string
+	var sentAt time.Time
 	r := bufio.NewReader(c)
-	enc.Encode(network.Msg{T: "hello"})
-	enc.Encode(network.Msg{T: "queue", Mode: "pvp", TC: "10+0"})
+	send(network.Msg{T: "hello"})
+	send(network.Msg{T: "queue", Mode: "pvp", TC: "10+0"})
 	turn := -1
 	for {
 		line, err := r.ReadBytes('\n')
@@ -193,7 +259,7 @@ func randomPlayer(ctx context.Context, c net.Conn, seed uint64, moves, started *
 		}
 		switch m.T {
 		case "ping":
-			enc.Encode(network.Msg{T: "pong"})
+			send(network.Msg{T: "pong"})
 		case "start":
 			started.Add(1)
 			turn = 0
@@ -201,15 +267,25 @@ func randomPlayer(ctx context.Context, c net.Conn, seed uint64, moves, started *
 				turn = 1
 			}
 		case "state":
+			mu.Lock()
+			if pending != "" && m.Last == pending {
+				lat.add(time.Since(sentAt))
+				pending = ""
+			}
+			mu.Unlock()
 			if m.Status != "playing" { // game over: queue again
-				enc.Encode(network.Msg{T: "queue", Mode: "pvp", TC: "10+0"})
+				send(network.Msg{T: "queue", Mode: "pvp", TC: "10+0"})
 				continue
 			}
 			if int(m.Turn) == turn && m.Err == "" && len(m.Legal) > 0 {
 				mv := m.Legal[rng.IntN(len(m.Legal))]
 				think := 500*time.Millisecond + time.Duration(rng.IntN(1000))*time.Millisecond
 				time.AfterFunc(think, func() {
-					if enc.Encode(network.Msg{T: "move", UCI: mv}) == nil {
+					mu.Lock()
+					pending, sentAt = mv, time.Now()
+					err := enc.Encode(network.Msg{T: "move", UCI: mv})
+					mu.Unlock()
+					if err == nil {
 						moves.Add(1)
 					}
 				})

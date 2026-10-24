@@ -47,24 +47,40 @@ If that fails, install Go from <https://go.dev/dl/>. On Windows, pick the
 
 ```powershell
 go build -o bin/kaiju-server.exe ./cmd/kaiju-server
-./bin/kaiju-server.exe              # listens on :7777
+./bin/kaiju-server.exe              # TCP on :7777, WebSocket on :7778
 ```
 
 You should see:
 
 ```
-2026/10/23 23:19:43 INFO kaiju-server listening addr=[::]:7777
+2026/10/24 10:43:12 INFO restored games count=0 data-dir=data
+2026/10/24 10:43:12 INFO kaiju-server listening addr=[::]:7777
+2026/10/24 10:43:12 INFO websocket listening addr=ws://[::]:7778/ws
 ```
 
 Flags:
 
-| flag        | default | meaning                                                  |
-|-------------|---------|----------------------------------------------------------|
-| `-addr`     | `:7777` | TCP address to listen on (`127.0.0.1:7777` = local only) |
-| `-ai-depth` | `6`     | maximum AI search depth; the AI also respects its clock  |
-| `-gogc`     | `200`   | Go GC target; see `app.DefaultGCPercent` and TESTING.md   |
+| flag          | default | meaning |
+|---------------|---------|---------|
+| `-addr`       | `:7777` | TCP address to listen on (`127.0.0.1:7777` = local only) |
+| `-ws-addr`    | `:7778` | WebSocket address (path `/ws`); `-ws-addr=` (empty) turns it off |
+| `-ws-origins` |         | extra hosts browsers may connect from, comma-separated (the server's own host is always allowed) |
+| `-data-dir`   | `data`  | where the crash-recovery log lives; `-data-dir=` (empty) turns persistence off. The log holds session tokens: keep it out of synced folders |
+| `-plugins`    |         | plugins to enable, e.g. `gamelog:./pgn,bookonly:book.txt` (see ARCHITECTURE.md) |
+| `-ai-depth`   | `6`     | maximum AI search depth; the AI also respects its clock |
+| `-gogc`       | `200`   | Go GC target; see `app.DefaultGCPercent` and TESTING.md |
 
-Stop the server with **Ctrl+C**. Games are kept in memory only, so running games end and clients see the connection drop. After a restart, clients reconnect automatically and can start new games.
+Time controls are written as minutes + increment seconds, for example `5+3`.
+Add `d` and seconds for a delay: `5+0d3` gives 5 minutes, no increment and a 3-second delay.
+
+**Ctrl+C** stops the server. Games in progress are **not** lost:
+- They are in `data/games.wal`, and the next start restores them.
+- Clients reconnect on their own and continue where they were.
+
+The same happens after a crash or power cut.
+
+If `go build` says the output file is "used by another process" and no server is running,
+OneDrive or antivirus is scanning the new exe. Wait a moment, or build to a folder outside OneDrive.
 
 ### Talk to it without the client (optional)
 
@@ -102,7 +118,7 @@ So our client in `client/kaiju/` is not built in place.
 `scripts/build-client.ps1` builds it in four steps:
 
 1. It checks the prerequisites below.
-2. It copies `chess_game.go`, `logic.go` and `netclient.go` into `third_party/kaiju/src/`.
+2. It copies every client source file into `third_party/kaiju/src/`, except tests and `stub.go`.
    They are prefixed `chess_` so nothing of Kaiju's is overwritten.
 3. It moves Kaiju's demo `main.test.go` aside, because the demo also defines `getGame()`.
    Then it runs `go build -tags kaiju` inside `third_party/kaiju/src`.
@@ -119,7 +135,16 @@ Kaiju or a GPU.
 
 ### Prerequisites
 
-Check each one in a new terminal:
+The quickest route on Windows 10/11 is winget, in an ordinary terminal:
+
+```powershell
+winget install --id GoLang.Go --exact
+winget install --id BrechtSanders.WinLibs.POSIX.MSVCRT --exact
+```
+
+The second is mingw64 (gcc). It is the MSVCRT build, which matches Kaiju's prebuilt libraries.
+
+Then open a **new** terminal, so PATH picks both up, and check each one:
 
 | need                  | check                     | expected                       | get it |
 |-----------------------|---------------------------|--------------------------------|--------|
@@ -129,7 +154,7 @@ Check each one in a new terminal:
 | Vulkan                | `vulkaninfo --summary`    | lists your GPU                 | GPU driver / [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) |
 | DirectX runtime       | (only if you see `XINPUT1_3.dll` errors) | | [DirectX End-User Runtime](https://www.microsoft.com/en-us/download/details.aspx?id=35) |
 
-**Installing mingw64.** Kaiju's author uses
+**Installing mingw64 by hand instead.** Kaiju's author uses
 `x86_64-15.2.0-release-win32-seh-msvcrt-rt_v13-rev0.7z` from
 <https://github.com/niXman/mingw-builds-binaries/releases>.
 1. Extract it to `C:\mingw64`.
@@ -166,7 +191,8 @@ Run it from `bin/client`, because Kaiju looks for `game_content/` relative to th
 | **P**            | join the queue for a human opponent       |
 | click, click     | select one of your pieces, then a green target square |
 | **D**            | offer a draw, or accept the opponent's offer |
-| **R**            | resign                                    |
+| **H**            | hint: the AI's best move is shown in blue, and its evaluation in the title |
+| **R**, **R**     | resign (press twice within 3 s)           |
 
 The window title is the HUD: clocks, whose move it is, and messages.
 
@@ -175,26 +201,33 @@ Environment variables:
 | variable           | default          | meaning                    |
 |--------------------|------------------|----------------------------|
 | `KAIJU_CHESS_ADDR` | `127.0.0.1:7777` | server to connect to       |
-| `KAIJU_CHESS_TC`   | `5+3`            | time control for new games: minutes+increment seconds |
+| `KAIJU_CHESS_TC`   | `5+3`            | time control for new games, e.g. `5+3` or `5+0d3` (delay) |
 
 To play two humans on one machine:
 1. Open two terminals in `bin/client` and run `./chess-kaiju.exe` in each.
 2. Press **P** in both windows.
 
-To test reconnection, close one window mid-game and start it again.
-You will be offered a fresh session: a restarted client doesn't remember its token,
-so this is not a reconnect. The reconnect path is the network dropping while the
-client keeps running. Then the client retries automatically (0.5 s, 1 s, 2 s, … up to 8 s)
-and the server restores the game.
+Reconnecting:
+- **The client remembers its game** in `bin/client/session.token`. Close the window
+  mid-game and start it again, and you are back in the same game, same colour.
+- **A network drop is handled while the client runs.** It retries automatically
+  (0.5 s, 1 s, 2 s, … up to 8 s) and the server restores the game.
+- **A server restart** works the same way, through the crash-recovery log.
+
+Two clients on one machine need separate folders: copy `bin/client` to a second folder.
+Otherwise they share one token file and so one seat.
 
 ### The board scan
 
 `source/Polycam auto shoot .glb` is a photogrammetry scan of a real wooden set.
 The board and all 32 pieces are fused into one mesh, so the pieces cannot move
-independently. The client therefore shows the scan as **static scenery beside
+independently. The client therefore shows the scan as **static scenery behind
 the play board**, and plays on a generated 8×8 board with simple pieces.
 Its placement is set by the `scan*` constants at the top of `client/kaiju/chess_game.go`.
 If it appears in the wrong place or at the wrong size, tune those.
+
+The scan has no vertex normals, and Kaiju's own glTF loader requires them. So the client
+reads it with its own small loader (`client/kaiju/glb.go`), which computes them.
 
 If someone later splits the scan into per-piece meshes in Blender, swap them in
 for the `pieceShapes` table in the same file.
@@ -213,3 +246,5 @@ for the `pieceShapes` table in the same file.
 | title says `connection lost, reconnecting...` | server not running, or `KAIJU_CHESS_ADDR` is wrong |
 | clicks select the wrong square (mirrored top-to-bottom) | the client passes `Mouse.Position()` to `TryPlaneHit` as Kaiju's editor does (see `input()` in `chess_game.go`); if your platform differs, flip Y there: `pos := mouse.Position(); pos.SetY(float32(g.host.Window.Height()) - pos.Y())` and pass `pos` |
 | `go: go.mod requires go >= 1.26` while building the server | you are inside `third_party/kaiju`; build the server from the repo root |
+| the client rejoins an old game you don't want | delete `bin/client/session.token` |
+| `board scan not loaded` in the client log | `game_content/board_scan.glb` is missing or not a GLB; re-run the build script |

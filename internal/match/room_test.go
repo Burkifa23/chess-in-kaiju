@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"chessinkaiju/internal/engine"
+	"chessinkaiju/internal/engine/ai"
 )
 
 type harness struct {
@@ -275,12 +276,41 @@ func TestCounterOfferAgreesDraw(t *testing.T) {
 func TestAISearchesAreBounded(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	for range 4 * cap(aiSlots) {
+	for range 4 * ai.SlotCap() {
 		r, _ := New(Config{TC: TimeControl{Base: time.Minute}, AI: [2]bool{true, true}, AIDepth: 64})
 		go r.Run(ctx)
 	}
 	time.Sleep(500 * time.Millisecond)
-	if peak := aiPeak.Load(); peak == 0 || int(peak) > cap(aiSlots) {
-		t.Fatalf("peak concurrent searches %d, cap %d", peak, cap(aiSlots))
+	if peak := ai.PeakSlots(); peak == 0 || peak > ai.SlotCap() {
+		t.Fatalf("peak concurrent searches %d, cap %d", peak, ai.SlotCap())
+	}
+}
+
+func TestDelayMoveWithinDelayCostsNothing(t *testing.T) {
+	h := start(t, Config{TC: TimeControl{Base: time.Second, Delay: 500 * time.Millisecond}})
+	s := h.play("e2e4")
+	if s.WhiteMs != 1000 || s.DelayMs != 500 {
+		t.Fatalf("white=%dms delay=%dms, want 1000/500", s.WhiteMs, s.DelayMs)
+	}
+}
+
+func TestDelaySlowMoveChargesOnlyTheExcess(t *testing.T) {
+	h := start(t, Config{TC: TimeControl{Base: time.Second, Delay: 100 * time.Millisecond}})
+	time.Sleep(300 * time.Millisecond)
+	s := h.play("e2e4")
+	if s.WhiteMs < 750 || s.WhiteMs > 850 {
+		t.Fatalf("white=%dms after a 300ms move with 100ms delay, want ~800", s.WhiteMs)
+	}
+}
+
+func TestDelayFlagFallsAfterRemainingPlusDelay(t *testing.T) {
+	begin := time.Now()
+	h := start(t, Config{TC: TimeControl{Base: 80 * time.Millisecond, Delay: 150 * time.Millisecond}})
+	s := h.next(engine.White)
+	if s.Status != "timeout" {
+		t.Fatalf("status %q", s.Status)
+	}
+	if el := time.Since(begin); el < 220*time.Millisecond {
+		t.Fatalf("flag fell after %v, before base+delay (230ms)", el)
 	}
 }

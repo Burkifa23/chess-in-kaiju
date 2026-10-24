@@ -10,8 +10,9 @@ every behaviour below had a failing test before it had code.
 |---------|----------------|------|
 | `go test -short ./...` | everything except the long load test and deepest perft | ~2 s |
 | `go test ./...` | the full suite, including full-depth perft and the 5,000-room load test | ~2 min |
-| `go test -race ./...` | the same, plus Go's race detector on every goroutine interaction (needs `gcc`, see [BUILD.md](BUILD.md)) | ~5 min |
+| `go test -race -short ./...` | the same as `-short`, with Go's race detector watching every goroutine interaction (needs `gcc`, see [BUILD.md](BUILD.md)) | ~1 min |
 | `go test -run XXX -fuzz FuzzFEN -fuzztime 60s ./internal/engine/` | random FEN strings never crash the parser or move generator | 60 s |
+| `go test -run XXX -fuzz FuzzCBORDecode -fuzztime 60s ./internal/network/` | random bytes on the CBOR WebSocket never crash the decoder | 60 s |
 | `go test -run XXX -bench . -benchmem ./internal/engine/...` | move generation and AI search allocate nothing | ~5 s |
 
 `go vet ./...` should also be clean.
@@ -40,6 +41,9 @@ every behaviour below had a failing test before it had code.
 
   `FuzzFEN` also runs perft depth 2 on every accepted position, so any accepted FEN is safe to search.
 - **Zero allocation**: `TestGenerateLegalNoAlloc` and `BenchmarkPerft4Kiwipete` (0 allocs/op).
+- **SAN** (`TestSAN`), the notation PGN files use. It covers castling, captures and en passant,
+  promotion and underpromotion, check `+` and mate `#`, and all three kinds of disambiguation
+  (`Nab3`, `N1b3`, `Nc3d5`).
 
 ### AI: `internal/engine/ai`
 
@@ -51,6 +55,11 @@ every behaviour below had a failing test before it had code.
   returns a legal move and leaves the position untouched.
 - **Zero allocation**: `TestSearchNoAlloc` asserts 0 heap allocations for a full search with a warm `Searcher`.
   This is the PRD's "noalloc hot path".
+- **Analysis**:
+  - the best move, mate distance and principal variation for mate in one;
+  - scores signed for the side to move;
+  - "being mated" reported as a negative mate.
+- **Search slots**: concurrency never exceeds one search per CPU, and a cancelled wait gives up without running.
 
 ### Rooms: `internal/match`
 
@@ -58,17 +67,44 @@ Each test drives a real `Room` goroutine through its public `Do` API:
 - checkmate, stalemate, insufficient material
 - threefold repetition (knight shuffle), the 50-move rule
 - flag fall, plus flag fall against a bare king, which is a draw
-- the Fischer increment
+- the Fischer increment, and the delay: a move inside the delay is free, a slow move pays only the excess,
+  and the flag falls after remaining + delay
 - resign, and draw offer/accept, including that you cannot accept your own offer
 - reconnect: re-joining a seat gets the full state
 - a stale connection's `Leave` cannot detach a newer one
 - an AI reply, and an AI-vs-AI game playing to completion
 - cancellation
+- observers (`observer_test.go`):
+  - start, move and end are seen in order;
+  - a veto rejects a move and costs no clock time;
+  - AI moves are not vetoed;
+  - `Multi` lets the first veto win.
+- **restoring a game**: replayed moves give the same position and clocks, and the
+  replayed history still counts toward threefold repetition. A restored game that
+  was already over (mate before its `end` record) ends at once.
+
+### Plugins and persistence: `internal/plugin`, `internal/store`
+
+- **Plugins.** Registration and enable-by-name, unknown names, factory errors, and duplicate names.
+  A panicking plugin is logged and skipped, and the plugins after it still run.
+  - `gamelog` writes correct PGN, including a custom start position (`1... Rxd1+`).
+  - `bookonly` allows book moves only while a book line continues the game.
+- **Store.** Reopening restores exactly the unfinished games, with their moves, clocks and tokens.
+  - Compaction drops finished games.
+  - A torn last line from a crash is ignored; a corrupt middle line is an error.
+  - Appends after `Close` are dropped safely.
+  - 50 concurrent writers lose nothing.
+  - The log compacts itself while running, once past its size limit.
+  - Move records stay small.
+  - A write error is logged at once, not only at `Close`.
 
 ### Network: `internal/network`
 
-Real connections over `net.Pipe` / TCP:
-- messages both ways
+Real connections over `net.Pipe`, TCP and WebSocket:
+- messages both ways, over TCP JSON, WebSocket JSON and WebSocket CBOR
+- a cross-origin browser connection is refused; an allowed origin is accepted
+- malformed CBOR and oversize WebSocket frames close the connection
+- browser-style WebSocket JSON (one object per frame, no newline) works
 - a silent peer is dropped by the heartbeat; a peer answering pings is kept
 - malformed JSON and 100 KB lines close the connection
 - `Close` flushes queued messages first
@@ -83,6 +119,22 @@ the real protocol with scripted clients, and covers:
 - a complete game against the AI with random moves
 - draw and resign
 - error replies for bad requests
+- a rejoining client is told its colour again, before the state
+- a plugin veto, through the full server
+- **WebSocket**: the scholar's mate, once in JSON and once in CBOR
+- **analysis**:
+  - a given position, the current game against the AI, and error cases;
+  - one request at a time per player;
+  - **refused in a game against a person**, even with an explicit `fen`;
+  - a server-wide budget: with more requests than capacity, exactly the excess is refused.
+- **crash recovery** (`recovery_test.go`):
+  1. play a game;
+  2. "crash" the server mid-game;
+  3. reopen the log and restore into a new server;
+  4. reconnect both players with their old tokens.
+
+  The position and clocks are identical, and play continues.
+  - A game that can't be restored is skipped, and the others still come back.
 
 ### Load: `TestManyRooms`
 
@@ -91,8 +143,8 @@ with under 5% of CPU time in garbage collection.**
 - The test re-runs itself as a child process that opens 10,000 real TCP
   connections and plays random legal moves with a 0.5–1.5 s think time.
   This keeps the clients' own garbage out of the server's measurement.
-- The parent runs the server exactly as `cmd/kaiju-server` does: `GOMAXPROCS=4`
-  and `GOGC=200`, which is `app.DefaultGCPercent`.
+- The parent runs the server exactly as `cmd/kaiju-server` does: `GOMAXPROCS=4`,
+  `GOGC=200` (`app.DefaultGCPercent`), and **the crash-recovery log on**, so every move is also written and fsynced.
 - It measures across **two whole GC cycles**, about 80 s.
 
   `runtime/metrics` only refreshes its CPU estimates when a cycle ends. A
@@ -101,12 +153,25 @@ with under 5% of CPU time in garbage collection.**
 - It reports GC CPU as a share of busy CPU. It subtracts idle mark-worker time,
   which runs only on cores with nothing else to do, as the `runtime/metrics` docs advise.
 - It fails if the share is over 5% or not a number.
+- **Latency.** Every move is timed from the moment the player sends it to the state that confirms it.
+  That round trip covers validation, the room, the broadcast and the network.
+  The test fails if the p99 over the window exceeds the PRD's **10 ms locally**.
 
 Typical result on the development machine:
 
 ```
-5000 rooms, ~400000 moves in 1m20s, 2 GC cycles: GC = 2-3% of busy CPU
+move round trip over 610227 samples: p50 0s, p99 511µs
+5000 rooms, ~610230 moves in 2m1s, 2 GC cycles: GC = 1.82% of busy CPU
 ```
+
+The p50 shows as 0 because it is below Windows' ~0.5 ms clock resolution.
+Inside a full `go test ./...` the other test packages compete for CPU. The latest such run measured
+p50 0.53 ms and p99 7.0 ms, with GC at 0.46%: still under the limit, but with less margin.
+For a clean number, run the load test alone.
+
+The PRD's **50 ms global** target depends on the network path, so loopback can't measure it.
+To check it, run the server in one region and this test's client half (the child process,
+`LOAD_CLIENT_ADDR=host:port`) in another, and read the reported p99.
 
 With Go's default `GOGC=100` the same load averages about 5%. That is why the
 server raises it. The live heap is only ~85 MB, so the cost is a peak heap of about 0.25 GB.
@@ -125,7 +190,15 @@ in `logic.go` and `netclient.go` and is tested:
 - FEN placement parsing
 - the click-to-move selector, including the queen default on promotion
 - the reconnect backoff schedule
-- the network client reconnecting with its token and answering pings, against a fake server
+- the network client:
+  - reconnects with its token and answers pings, against a fake server;
+  - reports `session_lost` when the server no longer knows the token;
+  - drops a silent (half-open) connection;
+  - keeps its token in a file, so a restarted client rejoins.
+- the GLB reader:
+  - reads the real Polycam scan: vertex and index counts, unit normals, the albedo JPEG;
+  - computes the right normal for a synthetic triangle;
+  - rejects bad files.
 
 The rendering itself (`chess_game.go`) is checked by running the client.
 See the manual checklist below.
@@ -136,11 +209,13 @@ After `scripts/build-client.ps1` (see [BUILD.md](BUILD.md)):
 
 1. Start the server and the client. The title shows "press A to play the AI...".
 2. Press **A**:
-   - The board and pieces appear, and the scan stands beside the board.
+   - The board and pieces appear, and the scan stands behind the board.
    - Click e2, then e4. The AI answers within a couple of seconds and the clocks tick.
-3. Start a second client and press **P** in both:
+   - Press **H**: one move lights up blue, and the title shows its evaluation.
+3. Close the client window and start it again. You are back in the same game, with the same colour.
+4. Start a second client from a *copy* of `bin/client` (each copy keeps its own token), and press **P** in both:
    - One window gets white and the other black.
    - The black window shows the board from black's side.
-4. Offer a draw (**D**) in one window. The other's title says "draw offered". Press **D** there and the game ends agreed.
-5. Stop the server mid-game: the title shows "connection lost". Start it again:
-   the client reconnects and the title says the server lost the game. Press **A** or **P** to start a new one. Games are in memory only; see ARCHITECTURE.md.
+5. Offer a draw (**D**) in one window. The other's title says "draw offered". Press **D** there and the game ends agreed.
+6. Kill the server mid-game (`taskkill /F /IM kaiju-server.exe`): the title shows "connection lost".
+   Start it again with the same `-data-dir`. The client reconnects into the same position, with the same clocks.

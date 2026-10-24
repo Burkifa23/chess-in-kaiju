@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"math/rand/v2"
 	"net"
 	"testing"
 	"time"
 
+	"chessinkaiju/internal/match"
 	"chessinkaiju/internal/network"
 )
 
@@ -290,4 +292,45 @@ func TestTokenTakeoverClosesOldConnection(t *testing.T) {
 			return
 		}
 	}
+}
+
+type vetoE4 struct{ match.NopObserver }
+
+func (vetoE4) Validate(g match.GameView, uci string) error {
+	if g.ID == "" {
+		return errors.New("room has no id")
+	}
+	if uci == "e2e4" {
+		return errors.New("no e4 here")
+	}
+	return nil
+}
+
+func TestObserverVetoOverTheWire(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s := New(Config{AIDepth: 2, Observer: vetoE4{}})
+	w, _ := pvpPair(t, s, ctx, "5+0")
+	w.send(network.Msg{T: "move", UCI: "e2e4"})
+	if m := w.expect("state"); m.Err != "no e4 here" {
+		t.Fatalf("err %q", m.Err)
+	}
+	w.send(network.Msg{T: "move", UCI: "d2d4"})
+	if m := w.expect("state"); m.Err != "" || m.Last != "d2d4" {
+		t.Fatalf("%+v", m.State)
+	}
+}
+
+// A client that restarted only has its token: the server must say again
+// which colour it plays before the state.
+func TestRejoinResendsColour(t *testing.T) {
+	s, ctx := newServer(t)
+	_, b := pvpPair(t, s, ctx, "5+0")
+	b.conn.Close()
+	b2 := connect(t, s, ctx)
+	b2.hello(b.token)
+	if m := b2.expect("start"); m.Color != "black" {
+		t.Fatalf("colour %q", m.Color)
+	}
+	b2.expect("state")
 }

@@ -5,28 +5,36 @@
 Dependencies only point downward:
 
 ```
-cmd/kaiju-server        main: flags, listener, signal handling
-  └─ internal/app       sessions (reconnect tokens), matchmaking, room lifecycle
-       ├─ internal/network   TCP + newline-delimited JSON, heartbeat
-       └─ internal/match     one Room goroutine per game: turns, clocks, draw rules, AI seat
-            └─ internal/engine/ai   alpha-beta search
-                 └─ internal/engine  bitboards, move generation, FEN, Zobrist hashing
+cmd/kaiju-server        main: flags, listeners, plugins, crash log, signal handling
+  └─ internal/app       sessions (reconnect tokens), matchmaking, analysis, room lifecycle, restore
+       ├─ internal/network   TCP and WebSocket transports, JSON and CBOR codecs, heartbeat
+       ├─ internal/store     append-only crash-recovery log
+       ├─ internal/plugin    compiled-in hooks (gamelog, bookonly)
+       └─ internal/match     one Room goroutine per game: turns, clocks, draw rules, AI seat, observer hooks
+            └─ internal/engine/ai   alpha-beta search, analysis, the shared search-slot pool
+                 └─ internal/engine  bitboards, move generation, FEN, SAN, Zobrist hashing
 
 client/kaiju            desktop client, compiled inside the Kaiju engine tree
 ```
 
-- **`internal/engine`** is pure rules. It imports only `math/bits`, `strings`,
-  `strconv` and `errors`: no networking, goroutines or I/O.
+- **`internal/engine`** is pure rules. It imports only the standard library's `math/bits`,
+  `strings`, `strconv` and `errors`: no networking, goroutines or I/O.
   - The position is twelve `uint64` bitboards: one per colour and piece type.
   - Move generation writes into a fixed `MoveList` array, so it never allocates.
   - Legality is "generate pseudo-legal, make the move, is my king attacked, unmake".
+  - `SAN` renders standard algebraic notation (`Nbd7`, `exd6`, `O-O`, `e8=Q+`) for PGN.
 - **`internal/engine/ai`** does the search:
   - negamax alpha-beta with iterative deepening and principal variation search
   - quiescence search on captures
   - a transposition table, MVV-LVA and killer-move ordering
 
-  Evaluation is material plus piece-square tables. A `Searcher` owns all its buffers;
-  rooms borrow them from a `sync.Pool`. The search checks its `context` every 2,048 nodes.
+  Evaluation is material plus piece-square tables.
+  - `Search` returns a move.
+  - `Analyze` also returns the score, mate distance, depth and principal variation.
+
+  A `Searcher` owns all its buffers. **Every search in the process goes through
+  `ai.WithSlot`**, which allows one search per CPU and lends a pooled `Searcher`
+  (about 6 MB). AI games and analysis requests share that limit.
 - **`internal/match`** has no locks. Each `Room` is one goroutine selecting on four channels:
   - player actions (`Do`)
   - the flag timer for the side to move
@@ -36,26 +44,150 @@ client/kaiju            desktop client, compiled inside the Kaiju engine tree
   It sends a full `State` snapshot after every change, so a client that missed a
   message, or reconnects, needs only the latest one.
 - **`internal/network`** knows nothing about chess beyond the message shape.
-- **`internal/app`** maps tokens to sessions under one mutex. Sessions outlive
-  connections, which is what makes reconnect work. Connecting again with the same
-  token takes over the session and closes the older connection. If the server no
-  longer knows a token, `welcome` carries a new one and the client starts fresh.
+- **`internal/app`** maps tokens to sessions under one mutex.
+  - Sessions outlive connections, which is what makes reconnect work.
+  - Connecting again with the same token takes over the session and closes the older connection.
+  - If the server no longer knows a token, `welcome` carries a new one and the client starts fresh.
+
+## Observers: the seam for plugins and persistence
+
+A room reports its life to a `match.Observer`. It is called synchronously from the
+room's own goroutine, so a single observer shared by many rooms is called concurrently:
+
+```go
+type Observer interface {
+	Started(g GameView)                    // a new game (not a restored one)
+	Validate(g GameView, uci string) error // before a human move; an error rejects it
+	Moved(g GameView)                      // after every move, with the new clocks
+	Ended(g GameView)                      // game over (not on server shutdown)
+}
+```
+
+`GameView` holds the game id, its config (time control, AI seats, player tokens),
+the moves so far, and the current state.
+
+`match.Multi` chains observers; the first veto wins. The server chains plugins first, then the crash log.
+- A plugin can therefore veto a move before anything is logged.
+- A vetoed move costs no clock time and comes back to the player as the state's `err`.
+- AI moves are never validated, because a veto would stall the game.
+
+## Plugins
+
+A plugin is a Go package that registers itself in `init()`, the way `database/sql` drivers do.
+`cmd/kaiju-server` imports it, and `-plugins name:arg,...` turns it on.
+Plugins are compiled in: no scripting runtime, and nothing loaded at run time.
+
+```go
+package myplugin
+
+import (
+	"log/slog"
+
+	"chessinkaiju/internal/match"
+	"chessinkaiju/internal/plugin"
+)
+
+func init() {
+	plugin.Register("announce", func(arg string) (match.Observer, error) {
+		return announcer{}, nil
+	})
+}
+
+type announcer struct{ match.NopObserver } // embed: implement only the hooks you need
+
+func (announcer) Ended(g match.GameView) {
+	slog.Info("game over", "id", g.ID, "result", g.State.Result, "moves", len(g.Moves))
+}
+```
+
+To use it:
+1. Add `_ "chessinkaiju/internal/plugin/myplugin"` to the imports in `cmd/kaiju-server/main.go`.
+2. Run with `-plugins announce`.
+
+Every hook is wrapped. A plugin that panics is logged and skipped, and a panicking
+`Validate` allows the move: one broken plugin never stops a game.
+
+Things a plugin author should know:
+- **Hooks run inside the room's goroutine.** A slow hook delays that game.
+  A slow `Validate` also spends the mover's clock, because it runs before the move is charged.
+  Hand slow work, such as network calls, to your own goroutine.
+- **`GameView.Moves` is the full move list.** `GameView.Config.Moves` is only the prefix a restored game was replayed from.
+- **`GameView.Config.Seats` holds the players' session tokens**, which act as passwords for a seat.
+  Plugins are compiled in and trusted, but never log or export them.
+
+Two plugins ship:
+
+| name | arg | what it does |
+|------|-----|--------------|
+| `gamelog` | directory | writes `<game id>.pgn` for every finished game (observe-only) |
+| `bookonly` | book file | while a game is still inside the opening book, rejects moves that leave it (a veto example). The book file has one opening per line, as space-separated UCI moves; `#` starts a comment |
+
+## Crash recovery
+
+`-data-dir` (default `./data`) holds `games.wal`, an append-only log with one JSON record per line:
+
+```
+{"k":"start","id":"…","fen":"…","tc":[300000,3000,0],"ai":[false,true],"seats":["<token>",""]}
+{"k":"move","id":"…","uci":"e2e4","w":299000,"b":300000}
+{"k":"end","id":"…"}
+```
+
+`tc` is base, increment and delay in ms. `w`/`b` are both clocks after the move.
+
+- **Writing.** `store.Log` is an observer. A single writer goroutine takes whatever
+  records are queued, writes them, and calls `fsync` once.
+  - Records that arrive during an `fsync` go out together in the next batch (group commit).
+  - A room never waits for the disk unless 4,096 records are already queued.
+  - A crash can lose only records not yet synced: well under a second of moves.
+- **Staying small.** The writer also keeps the unfinished games in memory.
+  When the file passes 64 MB (`store.DefaultLimit`), it rewrites the file down to just those games.
+  It uses the same atomic temp-file-and-rename as startup. If the live games alone are large, it waits until the file doubles.
+  A server running for weeks therefore keeps a log about the size of its live games, and restarts quickly.
+- If writing fails (disk full, file locked), the first error is logged at once.
+  Games after that point may not survive a crash.
+- **Recovering.** At startup the server:
+  1. replays the log, streaming it line by line. A torn last line from a crash mid-write is ignored; a broken line anywhere else is an error.
+  2. keeps every game without an `end` record;
+  3. rewrites the log with only those games: a temp file, `fsync`, then `rename`.
+     The rename is the atomic step, so a crash during recovery leaves either the old log or the new one.
+  4. restores the rooms with their moves and clocks. Downtime is not charged.
+     A game whose last move had already ended it (the crash came before its `end` record) is finished, not resumed.
+     A game that can't be restored is logged and skipped; it doesn't block the others.
+  5. re-creates sessions under their old tokens. Players reconnect into their games as usual.
+- A move reaches players as soon as it is queued for the log, before the `fsync`.
+  So a crash can lose a move that the players already saw. The game then resumes one move earlier.
+- On a clean shutdown (Ctrl+C), running games are *not* ended. They are kept for the next start.
+- The ports are bound before the log is opened. A second server started by mistake on the same ports
+  therefore fails before it can touch the log. Don't point two servers at one `-data-dir`.
+- **`games.wal` contains session tokens**, which act as passwords for a seat.
+  - On Linux and macOS it is created owner-only (0600).
+  - On Windows it inherits the folder's permissions, so keep `-data-dir` somewhere private.
+  - Don't keep it in a synced folder such as OneDrive.
+  - `data/` is in `.gitignore`.
 
 ## Protocol
 
-Communication is over TCP, default port 7777. Each message is one JSON object on one line,
-and its kind is in `"t"`.
+Communication works over two transports, carrying the same messages:
+- **TCP**, default port 7777: one JSON object per line.
+- **WebSocket** at `ws://host:7778/ws`. The subprotocol picks the encoding:
+  - `chess.json`: text frames, one JSON object per frame; a trailing newline is optional (the default);
+  - `chess.cbor`: binary frames, one [CBOR](https://cbor.io) item per message, with the same field names.
+
+  Browsers may connect only from the server's own host, or from hosts listed in `-ws-origins`.
+
+Every message has its kind in `"t"`.
 
 **Client → server**
 
 | t | fields | meaning |
 |---|--------|---------|
 | `hello` | `token?` | must be first. With a known token you rejoin your game |
-| `queue` | `mode`: `"ai"` \| `"pvp"`, `tc`: `"5+3"` | start a game. `tc` = minutes + increment seconds (0 < minutes ≤ 180, increment 0–60). Refused while already queued or playing |
+| `queue` | `mode`: `"ai"` \| `"pvp"`, `tc`: `"5+3"` or `"5+0d3"` | start a game. `tc` = minutes + increment seconds, with an optional `d` + delay seconds (0 < minutes ≤ 180; increment and delay 0–60). Refused while already queued or playing |
 | `move` | `uci`: `"e2e4"`, `"e7e8q"` | make a move |
 | `resign` | | |
-| `draw_offer` | | offer stands until the opponent moves or accepts. Offering while the opponent's offer is pending agrees the draw |
+| `draw_offer` | | the offer stands until the opponent moves or accepts. Offering while the opponent's offer is pending agrees the draw |
 | `draw_accept` | | accept the opponent's offer |
+| `analyze` | `fen?`, `ms?` | ask the AI about a position: the given `fen`, or your current game. `ms` is the think time (default 1000, at most 2000). Refused during a game against a person, whatever `fen` is sent. One request at a time per player. At most a quarter of the CPUs analyse at once server-wide; beyond that the reply is `error` "analysis busy". This keeps hints from starving AI games, whose clocks are running |
 | `pong` | | reply to `ping` |
 
 **Server → client**
@@ -64,10 +196,11 @@ and its kind is in `"t"`.
 |---|--------|---------|
 | `welcome` | `token` | keep this to reconnect |
 | `queued` | | waiting for an opponent |
-| `start` | `color`: `"white"` \| `"black"` | game found |
+| `start` | `color`: `"white"` \| `"black"` | game found. It is also sent when you rejoin a game, before its state |
 | `state` | see below | full snapshot after every change |
+| `analysis` | `uci`, `score_cp`, `mate`, `depth`, `pv` | the answer to `analyze`. The best move is in `uci`. `score_cp` is in centipawns for the side to move. `mate` > 0 means the side to move mates in that many moves, and < 0 means it is mated. `pv` is the expected line |
 | `ping` | | answer with `pong`, or be dropped after 15 s of silence |
-| `error` | `msg` | request refused, connection stays open (except a bad first message) |
+| `error` | `msg` | request refused. The connection stays open, except after a bad first message |
 
 `state` fields:
 
@@ -76,6 +209,7 @@ and its kind is in `"t"`.
 | `fen` | the position |
 | `turn` | `0` white, `1` black |
 | `white_ms`, `black_ms` | the clocks, read at `at` (unix ms); the client counts down locally between updates |
+| `delay_ms` | the per-move delay, if the time control has one |
 | `legal` | UCI moves for the side to move |
 | `last` | the last move |
 | `status` | `playing`, `checkmate`, `stalemate`, `threefold`, `fifty`, `insufficient`, `timeout`, `resign`, `agreed`, `aborted` |
@@ -83,35 +217,33 @@ and its kind is in `"t"`.
 | `draw_offer` | `white` \| `black` |
 | `err` | set only on the copy sent to a player whose action was refused |
 
-Malformed JSON or a line over 64 KB closes the connection.
+A malformed message, or one over 64 KB, closes the connection.
 
 ## Rooms and clocks
 
 - The clock runs from the moment the room starts. On each move:
-  1. The elapsed time comes off the mover's clock. If it is at or below zero, the mover flagged.
+  1. The time used comes off the mover's clock. With a delay, the first `delay` of the turn is free.
+     If the clock reaches zero, the mover has flagged.
   2. The increment is added.
-  3. A single `time.Timer` is re-armed for the opponent's remaining time.
+  3. A single `time.Timer` is re-armed for the opponent: remaining time plus the delay.
 
   There is no per-second ticker. Clients interpolate from `at`.
-- On timeout, the side with time left wins unless it has only a bare king or a single minor piece, which is a draw. That is the USCF-style rule; FIDE is stricter and awards the win whenever any mate is still possible.
-- Threefold repetition compares Zobrist hashes since the last irreversible move.
+- On timeout, the side with time left wins unless it has only a bare king or a single minor piece, which is a draw.
+  That is the USCF-style rule; FIDE is stricter and awards the win whenever any mate is still possible.
+- Threefold repetition compares Zobrist hashes since the last irreversible move. Restored games keep their history.
 - Disconnecting does not pause the clock. An abandoned game ends by flag.
 - The AI seat:
   1. searches a copy of the position in its own goroutine;
   2. gets a budget of min(remaining/30 + increment, 2 s);
   3. is cancelled through the room's context when the game ends.
 
-  At most one search per CPU runs at a time across all rooms. Each search holds a ~6 MB `Searcher`.
-  A room waiting for a slot keeps its clock running, so overload costs the AI time, not the server memory.
+  A room waiting for a search slot keeps its clock running, so overload costs the AI time, not the server memory.
 
-## Not built yet
+## Still open
 
 Each of these is marked with a `ponytail:` comment where it would go.
 
-- **Crash-recovery persistence.** Games live in memory, and a server restart ends them.
-- **Plugin runtime** (`internal/plugin`).
-- **WebSocket transport.** Add it when a browser client exists. Native TCP covers the desktop client.
-- **CBOR/binary encoding.** JSON is not a bottleneck at 5,000 rooms; see TESTING.md.
 - **Magic bitboards**, a captures-only generator for quiescence, and a richer evaluation.
-- **Underpromotion** in the client (it always promotes to a queen; the server accepts any promotion).
-- **A real in-game HUD** (the window title is the HUD) and **per-piece scan meshes**.
+- **Underpromotion** in the client: it always promotes to a queen. The server accepts any promotion.
+- **A real in-game HUD.** The window title is the HUD. Also missing: **per-piece scan meshes**.
+- **The global latency target** (< 50 ms). Only loopback is measured; see TESTING.md.

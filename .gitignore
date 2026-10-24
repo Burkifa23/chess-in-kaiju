@@ -1,3 +1,6 @@
 bin/
 *.exe
 /third_party/kaiju-build/
+# crash-recovery log (holds session tokens) and PGN output
+/data/
+/pgn/

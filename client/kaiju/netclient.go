@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"encoding/json"
 	"net"
+	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,6 +31,12 @@ type Msg struct {
 	Result    string   `json:"result,omitempty"`
 	DrawOffer string   `json:"draw_offer,omitempty"`
 	Err       string   `json:"err,omitempty"`
+	DelayMs   int64    `json:"delay_ms,omitempty"`
+	MS        int      `json:"ms,omitempty"` // analyze budget
+	Score     int      `json:"score_cp,omitempty"`
+	Mate      int      `json:"mate,omitempty"`
+	Depth     int      `json:"depth,omitempty"`
+	PV        []string `json:"pv,omitempty"`
 }
 
 // Client keeps one server connection alive. Received messages (except
@@ -38,15 +46,16 @@ type Msg struct {
 // restarted, or the game ended while we were away) the client gets
 // {T:"session_lost"} before the new welcome.
 type Client struct {
-	Inbox   chan Msg
-	addr    string
-	out     chan Msg
-	stop    chan struct{}
-	once    sync.Once
-	mu      sync.Mutex
-	token   string
-	backoff func(int) time.Duration
-	timeout time.Duration // silence longer than this = dead connection (server pings every 5 s)
+	Inbox     chan Msg
+	TokenFile string // if set, the session token is kept here so a restarted client rejoins its game
+	addr      string
+	out       chan Msg
+	stop      chan struct{}
+	once      sync.Once
+	mu        sync.Mutex
+	token     string
+	backoff   func(int) time.Duration
+	timeout   time.Duration // silence longer than this = dead connection (server pings every 5 s)
 }
 
 func NewClient(addr string) *Client {
@@ -96,6 +105,11 @@ func (c *Client) session() bool {
 	}()
 
 	c.mu.Lock()
+	if c.token == "" && c.TokenFile != "" {
+		if b, err := os.ReadFile(c.TokenFile); err == nil {
+			c.token = strings.TrimSpace(string(b))
+		}
+	}
 	hello := Msg{T: "hello", Token: c.token}
 	c.mu.Unlock()
 	enc := json.NewEncoder(conn)
@@ -133,6 +147,9 @@ func (c *Client) session() bool {
 				}
 				c.mu.Lock()
 				c.token, welcomed = m.Token, true
+				if c.TokenFile != "" && m.Token != hello.Token {
+					os.WriteFile(c.TokenFile, []byte(m.Token), 0o600) // best effort: losing it only costs a rejoin
+				}
 				c.mu.Unlock()
 			}
 			c.deliver(m)

@@ -67,7 +67,7 @@ var lmr [64][64]int8
 func init() {
 	for d := 1; d < 64; d++ {
 		for i := 1; i < 64; i++ {
-			lmr[d][i] = int8(0.75 + math.Log(float64(d))*math.Log(float64(i))/2.25)
+			lmr[d][i] = int8(0.5 + math.Log(float64(d))*math.Log(float64(i))/2.5)
 		}
 	}
 }
@@ -366,8 +366,9 @@ func (s *Searcher) negamax(p *engine.Position, depth, ply, alpha, beta int, null
 		} else {
 			// Late-move reduction: quiet moves ordered late rarely matter,
 			// so search them shallower and re-search only if they surprise.
+			// Never at the root, where quiet sacrifices (WAC's Qg6, Qh6) hide.
 			r := 0
-			if depth >= 3 && searched >= 3 && quiet && !inCheck && !p.InCheck() &&
+			if ply > 0 && depth >= 3 && searched >= 3 && quiet && !inCheck && !p.InCheck() &&
 				m != s.killers[ply][0] && m != s.killers[ply][1] {
 				r = int(lmr[min(depth, 63)][min(searched, 63)])
 				if pvNode {

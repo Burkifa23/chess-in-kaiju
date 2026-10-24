@@ -14,7 +14,15 @@ func (p *Position) captured(to int) Piece {
 
 // GeneratePseudo appends every move that obeys piece movement rules,
 // including ones that leave the mover's king in check.
-func (p *Position) GeneratePseudo(ml *MoveList) {
+func (p *Position) GeneratePseudo(ml *MoveList) { p.genPseudo(ml, true) }
+
+// GenerateCaptures fills ml with the legal captures and promotions only, for quiescence search.
+func (p *Position) GenerateCaptures(ml *MoveList) {
+	p.genPseudo(ml, false)
+	p.filterLegal(ml)
+}
+
+func (p *Position) genPseudo(ml *MoveList, quiets bool) {
 	ml.n = 0
 	us, them := p.side, p.side^1
 	own, enemy, occ := p.occ[us], p.occ[them], p.occ[2]
@@ -28,9 +36,9 @@ func (p *Position) GeneratePseudo(ml *MoveList) {
 	for b := pcs[Pawn]; b != 0; b &= b - 1 {
 		from := bits.TrailingZeros64(b)
 		to := from + fwd
-		if occ&(1<<to) == 0 {
+		if occ&(1<<to) == 0 && (quiets || promoRank&(1<<to) != 0) {
 			p.addPawn(ml, from, to, NoPiece, promoRank)
-			if startRank&(1<<from) != 0 && occ&(1<<(to+fwd)) == 0 {
+			if quiets && startRank&(1<<from) != 0 && occ&(1<<(to+fwd)) == 0 {
 				ml.add(newMove(from, to+fwd, Pawn, NoPiece) | flagDouble)
 			}
 		}
@@ -60,7 +68,11 @@ func (p *Position) GeneratePseudo(ml *MoveList) {
 			case King:
 				a = kingAtt[from]
 			}
-			for a &^= own; a != 0; a &= a - 1 {
+			a &^= own
+			if !quiets {
+				a &= enemy
+			}
+			for ; a != 0; a &= a - 1 {
 				to := bits.TrailingZeros64(a)
 				cap := NoPiece
 				if enemy&(1<<to) != 0 {
@@ -72,6 +84,9 @@ func (p *Position) GeneratePseudo(ml *MoveList) {
 	}
 
 	// Castling. The landing square is checked by the legality filter.
+	if !quiets {
+		return
+	}
 	if us == White {
 		p.addCastle(ml, CastleWK, 4, 6, 0x60, 5)
 		p.addCastle(ml, CastleWQ, 4, 2, 0x0E, 3)
@@ -100,21 +115,50 @@ func (p *Position) addCastle(ml *MoveList, right uint8, from, to int, empty uint
 	ml.add(newMove(from, to, King, NoPiece) | flagCastle)
 }
 
-// GenerateLegal fills ml with legal moves only.
+// GenerateLegal fills ml with legal moves only. A move can only expose the
+// king if the king moves, the mover is pinned, it is en passant, or the king
+// is already in check; only those are verified with make/unmake.
 func (p *Position) GenerateLegal(ml *MoveList) {
 	p.GeneratePseudo(ml)
+	p.filterLegal(ml)
+}
+
+func (p *Position) filterLegal(ml *MoveList) {
 	us := p.side
+	k := bits.TrailingZeros64(p.pieces[us][King])
+	risky := p.pinned(k) | 1<<k
+	check := p.attacked(k, us^1)
 	n := 0
 	for i := 0; i < ml.n; i++ {
 		m := ml.moves[i]
-		u := p.MakeMove(m)
-		if !p.attacked(bits.TrailingZeros64(p.pieces[us][King]), us^1) {
-			ml.moves[n] = m
-			n++
+		if check || m&flagEP != 0 || risky&(1<<m.From()) != 0 {
+			u := p.MakeMove(m)
+			illegal := p.attacked(bits.TrailingZeros64(p.pieces[us][King]), us^1)
+			p.UnmakeMove(m, u)
+			if illegal {
+				continue
+			}
 		}
-		p.UnmakeMove(m, u)
+		ml.moves[n] = m
+		n++
 	}
 	ml.n = n
+}
+
+// pinned returns the side to move's pieces that stand alone between their
+// king on k and an enemy slider.
+func (p *Position) pinned(k int) uint64 {
+	them := &p.pieces[p.side^1]
+	enemy := p.occ[p.side^1]
+	snipers := rookAtt(k, enemy)&(them[Rook]|them[Queen]) | bishopAtt(k, enemy)&(them[Bishop]|them[Queen])
+	var pins uint64
+	for ; snipers != 0; snipers &= snipers - 1 {
+		b := between[k][bits.TrailingZeros64(snipers)] & p.occ[2]
+		if b&(b-1) == 0 {
+			pins |= b & p.occ[p.side]
+		}
+	}
+	return pins
 }
 
 func (p *Position) InCheck() bool {

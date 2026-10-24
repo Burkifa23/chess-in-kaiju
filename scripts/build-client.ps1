@@ -5,13 +5,16 @@
 # files into the pinned Kaiju checkout (third_party/kaiju), builds there, and
 # puts the result in bin/client/. See docs/BUILD.md for the full walkthrough.
 #
-# Usage:  powershell -ExecutionPolicy Bypass -File scripts/build-client.ps1
+# Usage:  powershell -ExecutionPolicy Bypass -File scripts/build-client.ps1 [-OutDir <folder>]
+#         -OutDir builds somewhere else, e.g. while a running client locks bin/client.
+
+param([string]$OutDir = "")
 
 $ErrorActionPreference = "Stop"
 $root   = Split-Path -Parent $PSScriptRoot
 $kaiju  = Join-Path $root "third_party/kaiju"
 $src    = Join-Path $kaiju "src"
-$out    = Join-Path $root "bin/client"
+$out    = if ($OutDir) { [IO.Path]::GetFullPath($OutDir) } else { Join-Path $root "bin/client" }
 
 # 1. Prerequisites. Fail early with a clear message instead of a cgo error later.
 if (-not (Test-Path (Join-Path $src "go.mod"))) {
@@ -85,4 +88,4 @@ try {
 
 Write-Host "Built $out\chess-kaiju.exe"
 Write-Host "Run it from that folder (it reads game_content/ relative to the working directory):"
-Write-Host "  cd bin\client; .\chess-kaiju.exe"
+Write-Host "  cd $out; .\chess-kaiju.exe"

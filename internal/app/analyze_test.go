@@ -110,3 +110,34 @@ func TestAnalysisCapacityIsServerWide(t *testing.T) {
 		t.Fatalf("%d of %d refused, want exactly 3 over a capacity of %d", busy, n, cap(s.analyses))
 	}
 }
+
+func TestAnalyzeSeveralLines(t *testing.T) {
+	s, ctx := newServer(t)
+	c := connect(t, s, ctx)
+	c.hello("")
+	c.send(network.Msg{T: "analyze", MS: 300, MultiPV: 3, State: &match.State{FEN: "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"}})
+	m := c.expect("analysis")
+	if len(m.Lines) != 3 || m.Lines[0].UCI != m.UCI {
+		t.Fatalf("lines %+v best %q", m.Lines, m.UCI)
+	}
+	seen := map[string]bool{}
+	for _, l := range m.Lines {
+		if seen[l.UCI] || len(l.PV) == 0 || l.PV[0] != l.UCI {
+			t.Fatalf("bad line %+v in %+v", l, m.Lines)
+		}
+		seen[l.UCI] = true
+	}
+}
+
+// A finished position is refused up front, with or without multipv, not reported as a timeout.
+func TestAnalyzeFinishedPosition(t *testing.T) {
+	s, ctx := newServer(t)
+	c := connect(t, s, ctx)
+	c.hello("")
+	for _, multi := range []int{0, 3} {
+		c.send(network.Msg{T: "analyze", MS: 200, MultiPV: multi, State: &match.State{FEN: "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1"}}) // checkmate
+		if m := c.expect("error"); m.Msg != "game is over in that position" {
+			t.Fatalf("multipv %d: %q", multi, m.Msg)
+		}
+	}
+}

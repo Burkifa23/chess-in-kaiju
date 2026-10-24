@@ -23,7 +23,8 @@ type Config struct {
 	FEN      string // empty = standard start
 	TC       TimeControl
 	AI       [2]bool   // which seats the engine plays
-	AIDepth  int       // 0 = default
+	AIDepth  int       // 0 = default; used when AILevel is 0
+	AILevel  int       // 1 (beginner) to 5 (full strength), ai.LevelOf; 0 = plain search to AIDepth
 	Seats    [2]string // opaque per-seat ids (session tokens), carried for observers
 	Accounts [2]int64  // player account ids (0 = guest or AI), carried for observers
 	Rated    bool      // the result changes ratings; carried for observers
@@ -352,13 +353,17 @@ func (r *Room) maybeStartAI(ctx context.Context) {
 	r.aiCancel = cancel
 	pos := *r.pos // the search goroutine gets its own copy
 	hist := append([]uint64(nil), r.hashes[:len(r.hashes)-1]...)
-	depth, out := r.cfg.AIDepth, r.aiMoves
+	depth, level, out := r.cfg.AIDepth, r.cfg.AILevel, r.aiMoves
 	go func() {
 		defer cancel()
 		// Waiting for a slot keeps this side's clock running: under overload the
 		// AI plays faster or loses on time instead of exhausting memory.
 		var m engine.Move
-		if !ai.WithSlot(ctx, func(s *ai.Searcher) { m = s.Search(actx, &pos, depth, hist) }) {
+		search := func(s *ai.Searcher) { m = s.Search(actx, &pos, depth, hist) }
+		if level > 0 { // the level's own think time applies on top of the clock budget
+			search = func(s *ai.Searcher) { m = s.SearchLevel(actx, &pos, ai.LevelOf(level), hist) }
+		}
+		if !ai.WithSlot(ctx, search) {
 			return
 		}
 		if ctx.Err() == nil {

@@ -200,8 +200,9 @@ Every message has its kind in `"t"`.
 | `resign` | | |
 | `draw_offer` | | the offer stands until the opponent moves or accepts. Offering while the opponent's offer is pending agrees the draw |
 | `draw_accept` | | accept the opponent's offer |
-| `analyze` | `fen?`, `ms?` | ask the AI about a position: the given `fen`, or your current game. `ms` is the think time (default 1000, at most 2000). Refused during a game against a person, whatever `fen` is sent. One request at a time per player. At most a quarter of the CPUs analyse at once server-wide; beyond that the reply is `error` "analysis busy". This keeps hints from starving AI games, whose clocks are running |
+| `analyze` | `fen?`, `ms?`, `multipv?` | ask the AI about a position: the given `fen`, or your current game. `ms` is the think time (default 1000, at most 2000). `multipv` asks for that many best lines (at most 8). Refused during a game against a person, whatever `fen` is sent. One request at a time per player. At most a quarter of the CPUs analyse at once server-wide; beyond that the reply is `error` "analysis busy". This keeps hints from starving AI games, whose clocks are running |
 | `register` / `login` | `name`, `password` | create an account or sign in. The reply carries a **new token** for the session: the guest token stops working, so whoever held it doesn't get the account. Refused while queued or playing. Names are 3–20 of `A-Z a-z 0-9 _`, unique ignoring case; passwords need 8+ characters. Rate limits: five attempts, then one per 10 s, per player address (behind a proxy, see `-trusted-proxies`); per name, only *failed* attempts count, so nobody can lock a player out of their own password |
+| `queue` with `level` | `level`: 1–5 | with mode `ai` only: the AI's strength, from 1 (beginner: shallow, noisy, sometimes picks a weaker move) to 5 (the full engine). Without it the AI searches to the server's `-ai-depth`. The level survives a server restart |
 | `queue` with `rated: true` | | rated player-vs-player game; needs a login. Pairs by rating: each player accepts ±100, widening by 50 every 5 s of waiting, and a pair needs both to accept. An account can't play itself, or be queued or playing in two sessions at once |
 | `history` | `name?`, `page?` | finished games of a player (yourself if no name), 20 per page, newest first |
 | `game` | `game_id` | one finished game: PGN, names, start position and moves |
@@ -212,16 +213,16 @@ Every message has its kind in `"t"`.
 
 | t | fields | meaning |
 |---|--------|---------|
-| `welcome` | `token` | keep this to reconnect |
+| `welcome` | `token`, `name?`, `rating?` | keep the token to reconnect. `name` and `rating` are set when the token belongs to a signed-in session |
 | `queued` | | waiting for an opponent |
 | `start` | `color`: `"white"` \| `"black"` | game found. It is also sent when you rejoin a game, before its state |
 | `state` | see below | full snapshot after every change |
-| `analysis` | `uci`, `score_cp`, `mate`, `depth`, `pv` | the answer to `analyze`. The best move is in `uci`. `score_cp` is in centipawns for the side to move. `mate` > 0 means the side to move mates in that many moves, and < 0 means it is mated. `pv` is the expected line |
+| `analysis` | `uci`, `score_cp`, `mate`, `depth`, `pv` | the answer to `analyze`. The best move is in `uci`. `score_cp` is in centipawns for the side to move. `mate` > 0 means the side to move mates in that many moves, and < 0 means it is mated. `pv` is the expected line. With `multipv` > 1, `lines` holds `[{uci, score_cp, mate, pv}]`, best first, and the top-level fields repeat the best line |
 | `ping` | | answer with `pong`, or be dropped after 15 s of silence |
 | `account` | `token`, `name`, `rating` | signed in. Keep the new token: it replaces the old one |
 | `rating` | `name`, `rating` | your new rating after a rated game |
 | `history` | `games`: `[{id, white, black, tc, result, termination, rated, ended}]` | |
-| `game` | `game_id`, `pgn`, `white`, `black`, `fen`, `moves`, `result` | `moves` are UCI from `fen`, for replay; names are `""` for guests and the AI |
+| `game` | `game_id`, `pgn`, `white`, `black`, `fen`, `moves`, `fens`, `result` | `moves` are UCI from `fen`. `fens` is the position after each ply (`fens[0]` is the start), so a replay just steps through it. Names are `""` for guests and the AI |
 | `leaderboard` | `players`: `[{name, rating, rd}]` | |
 | `error` | `msg` | request refused. The connection stays open, except after a bad first message |
 

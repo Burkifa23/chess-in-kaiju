@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"chessinkaiju/internal/accounts"
+	"chessinkaiju/internal/engine"
 	"chessinkaiju/internal/match"
 	"chessinkaiju/internal/network"
 )
@@ -120,7 +121,7 @@ func (s *Server) accountRequest(sess *session, p *network.Peer, m network.Msg) {
 			return
 		}
 		p.Write(network.Msg{T: "game", GameID: g.ID, PGN: g.PGN, White: g.WhiteName, Black: g.BlackName,
-			Moves: g.Moves, State: &match.State{FEN: g.FEN, Result: g.Result}})
+			Moves: g.Moves, FENs: positions(g.FEN, g.Moves), State: &match.State{FEN: g.FEN, Result: g.Result}})
 
 	case "leaderboard":
 		players, err := st.Leaderboard(pageSize, max(m.Page, 0)*pageSize)
@@ -134,6 +135,26 @@ func (s *Server) accountRequest(sess *session, p *network.Peer, m network.Msg) {
 		}
 		p.Write(reply)
 	}
+}
+
+// positions replays moves from fen and returns every position, so clients
+// without a chess engine can step through a game. It stops at the first move
+// that doesn't apply (a corrupt record).
+func positions(fen string, moves []string) []string {
+	pos, err := engine.ParseFEN(fen)
+	if err != nil {
+		return nil
+	}
+	out := []string{pos.FEN()}
+	for _, uci := range moves {
+		m, ok := pos.ParseUCI(uci)
+		if !ok {
+			break
+		}
+		pos.MakeMove(m)
+		out = append(out, pos.FEN())
+	}
+	return out
 }
 
 // notifyRatings runs in the room's goroutine when a rated game is recorded:

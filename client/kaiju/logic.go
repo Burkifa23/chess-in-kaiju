@@ -150,11 +150,13 @@ func Backoff(n int) time.Duration {
 type Menu struct {
 	Presets []string
 	Sel     int
+	Level   int  // AI difficulty, 1-5
+	Rated   bool // queue rated PvP (needs a login)
 }
 
 // NewMenu starts on tc, adding it to the presets if it is not one of them.
 func NewMenu(tc string) Menu {
-	m := Menu{Presets: []string{"1+0", "3+2", "5+3", "10+0", "5+0d3"}}
+	m := Menu{Presets: []string{"1+0", "3+2", "5+3", "10+0", "5+0d3"}, Level: 3}
 	if m.Sel = slices.Index(m.Presets, tc); m.Sel < 0 {
 		m.Presets, m.Sel = append(m.Presets, tc), len(m.Presets)
 	}
@@ -169,6 +171,18 @@ func (m *Menu) Select(i int) {
 
 func (m *Menu) TC() string { return m.Presets[m.Sel] }
 
+// SetLevel picks the AI difficulty; values outside 1-5 are ignored.
+func (m *Menu) SetLevel(n int) {
+	if n >= 1 && n <= 5 {
+		m.Level = n
+	}
+}
+
+// LevelName is the menu label for AI level n (1-5).
+func LevelName(n int) string {
+	return [...]string{"", "Beginner", "Casual", "Club", "Expert", "Master"}[n]
+}
+
 // Screen is what the HUD shows over the board.
 type Screen int
 
@@ -177,7 +191,76 @@ const (
 	ScreenWaiting               // queued, no game yet
 	ScreenGame                  // clocks and game buttons
 	ScreenOver                  // result panel, until "New game"
+	ScreenLogin                 // name and password
+	ScreenHistory               // list of past games
+	ScreenReplay                // stepping through one past game
 )
+
+// ScreenOf is ScreenFor plus the menu's sub-views ("login", "history",
+// "replay"); a game in progress, or its result, always wins.
+func ScreenOf(view, color, queued string, over bool) Screen {
+	if s := ScreenFor(color, queued, over); s != ScreenMenu {
+		return s
+	}
+	return map[string]Screen{"login": ScreenLogin, "history": ScreenHistory, "replay": ScreenReplay}[view]
+}
+
+// BackView is where Back leads from a menu sub-view: a replay returns to
+// the history list, everything else to the main menu.
+func BackView(view string) string {
+	if view == "replay" {
+		return "history"
+	}
+	return ""
+}
+
+// Replay steps through a finished game's positions (fens[0] = start).
+type Replay struct {
+	FENs  []string
+	Moves []string
+	Ply   int // index into FENs
+}
+
+// NewReplay starts at the final position.
+func NewReplay(fens, moves []string) *Replay {
+	return &Replay{FENs: fens, Moves: moves, Ply: max(len(fens)-1, 0)}
+}
+
+func (r *Replay) Step(d int) { r.Ply = min(max(r.Ply+d, 0), max(len(r.FENs)-1, 0)) }
+
+func (r *Replay) FEN() string {
+	if len(r.FENs) == 0 {
+		return ""
+	}
+	return r.FENs[r.Ply]
+}
+
+// Last is the move that led to the current position, "" at the start.
+func (r *Replay) Last() string {
+	if r.Ply == 0 || r.Ply > len(r.Moves) {
+		return ""
+	}
+	return r.Moves[r.Ply-1]
+}
+
+func (r *Replay) Label() string { return fmt.Sprintf("move %d of %d", r.Ply, len(r.FENs)-1) }
+
+// HintText is the notice for an analysis reply: the best move, then any other lines.
+func HintText(m Msg) string {
+	score := func(cp, mate int) string {
+		if mate != 0 {
+			return fmt.Sprintf("mate in %d", mate)
+		}
+		return fmt.Sprintf("%+.2f", float64(cp)/100)
+	}
+	s := fmt.Sprintf("hint: %s (%s, depth %d)", m.UCI, score(m.Score, m.Mate), m.Depth)
+	for _, l := range m.Lines {
+		if l.UCI != m.UCI {
+			s += fmt.Sprintf(", %s (%s)", l.UCI, score(l.Score, l.Mate))
+		}
+	}
+	return s
+}
 
 // ScreenFor picks the screen. over is set when a game ends and cleared by "New game".
 func ScreenFor(color, queued string, over bool) Screen {

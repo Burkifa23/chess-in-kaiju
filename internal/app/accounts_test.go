@@ -215,4 +215,21 @@ func TestGameReplyHasMovesAndNames(t *testing.T) {
 	if g.State == nil || g.FEN == "" || g.White == "" || g.Black == "" {
 		t.Fatalf("game reply %+v", g)
 	}
+	// A client without a chess engine replays by stepping through positions.
+	if len(g.FENs) != len(g.Moves)+1 || g.FENs[0] != g.FEN {
+		t.Fatalf("%d positions for %d moves", len(g.FENs), len(g.Moves))
+	}
+}
+
+// A client reconnecting with a logged-in token must learn it is still logged in.
+func TestWelcomeNamesTheAccount(t *testing.T) {
+	s, ctx := accountsServer(t)
+	a := connect(t, s, ctx)
+	a.hello("")
+	a.account("register", "alice", "password1")
+	b := connect(t, s, ctx)
+	b.send(network.Msg{T: "hello", Token: a.token})
+	if w := b.expect("welcome"); w.Name != "alice" || w.Rating != 1500 {
+		t.Fatalf("welcome %+v", w)
+	}
 }

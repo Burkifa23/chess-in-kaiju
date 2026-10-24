@@ -179,6 +179,13 @@ powershell -ExecutionPolicy Bypass -File scripts/build-client.ps1
 On success the script prints `Built ...\bin\client\chess-kaiju.exe`. The first build
 compiles the whole engine and takes a few minutes; later builds are cached.
 
+While a client is running, Windows locks its exe, so a rebuild into `bin/client` fails.
+Build into another folder instead:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build-client.ps1 -OutDir C:\temp\chess-client
+```
+
 ### Run
 
 Start the server first (part 1). Then:
@@ -191,7 +198,18 @@ cd bin/client
 Run it from `bin/client`, because Kaiju looks for `game_content/` relative to the current folder.
 
 The main menu offers **Play AI**, **Find opponent** and the time controls
-1+0, 3+2, 5+3, 10+0 and 5+0d3 (5 minutes with a 3-second delay). In a game, the panel
+1+0, 3+2, 5+3, 10+0 and 5+0d3 (5 minutes with a 3-second delay). It also has the
+AI's level, from **Beginner** (1) to **Master** (5, the full engine). The default
+is **Club** (3).
+
+**Log in / Register** opens a name and password form; press Enter or click
+**Log in**, or **Register** to create the account (Esc goes back). Without
+`KAIJU_CHESS_TLS=1` the password crosses the network unencrypted, so use TLS for
+any server that isn't on your own machine (names 3–20 letters, digits or
+`_`; passwords 8+ characters). Once you're signed in, the menu shows your name
+and rating, a **Rated** toggle for **Find opponent**, and **History**. History lists
+your finished games. Click one to replay it, and step through the moves with
+**Prev** / **Next** or the arrow keys; **Back** or Esc returns. In a game, the panel
 on the left shows both clocks, whose move it is, the last move, messages and the game
 buttons; when the game ends a panel shows the result and why, with **New game**.
 Every button has a key:
@@ -203,7 +221,8 @@ Every button has a key:
 | **P**            | menu: join the queue for a human opponent |
 | click, click     | select one of your pieces, then a green target square; a pawn reaching the last rank asks **Q**ueen, **R**ook, **B**ishop or k**N**ight |
 | **D**            | offer a draw, or accept the opponent's offer |
-| **H**            | hint: the AI's best move is shown in blue, and its evaluation in the panel |
+| **H**            | hint: the AI's best move is shown in blue; the panel shows its evaluation and the next two candidate moves |
+| ←, →, Esc        | replay: previous move, next move, back to the history |
 | **R**, **R**     | resign (press twice within 3 s)           |
 | **N**            | after a game: back to the menu            |
 
@@ -216,6 +235,8 @@ Environment variables:
 |--------------------|------------------|----------------------------|
 | `KAIJU_CHESS_ADDR` | `127.0.0.1:7777` | server to connect to       |
 | `KAIJU_CHESS_TC`   | `5+3`            | time control selected in the menu; one that is not a preset, e.g. `7+5`, is added to the list |
+| `KAIJU_CHESS_TLS`  | unset            | `1` connects over TLS, e.g. to Caddy's port 7443 on a deployed server (`KAIJU_CHESS_ADDR=chess.example.com:7443`); see [deploy/README.md](../deploy/README.md) |
+| `KAIJU_CHESS_TLS_INSECURE` | unset    | `1` skips the certificate check. Only for a local Caddy using its internal CA; never against a real server |
 
 To play two humans on one machine:
 1. Open two terminals in `bin/client` and run `./chess-kaiju.exe` in each.

@@ -46,9 +46,13 @@ type Msg struct {
 	Games    []GameInfo   `json:"games,omitempty"`
 	Players  []PlayerInfo `json:"players,omitempty"`
 	PGN      string       `json:"pgn,omitempty"`
-	White    string       `json:"white,omitempty"` // game reply: names ("" = guest or AI)
+	Level    int          `json:"level,omitempty"`   // queue with mode "ai": 1 (beginner) to 5 (full strength)
+	MultiPV  int          `json:"multipv,omitempty"` // analyze: how many lines (default 1, at most 8)
+	Lines    []LineInfo   `json:"lines,omitempty"`   // analysis with multipv > 1, best first
+	White    string       `json:"white,omitempty"`   // game reply: names ("" = guest or AI)
 	Black    string       `json:"black,omitempty"`
 	Moves    []string     `json:"moves,omitempty"` // game reply: UCI from the start position in fen
+	FENs     []string     `json:"fens,omitempty"`  // game reply: the position after each ply, fens[0] = start
 
 	*match.State
 }
@@ -63,6 +67,14 @@ type GameInfo struct {
 	Termination string `json:"termination"`
 	Rated       bool   `json:"rated"`
 	Ended       int64  `json:"ended"` // unix seconds
+}
+
+// LineInfo is one line of a multi-line analysis.
+type LineInfo struct {
+	UCI   string   `json:"uci"`
+	Score int      `json:"score_cp,omitempty"`
+	Mate  int      `json:"mate,omitempty"`
+	PV    []string `json:"pv"`
 }
 
 // PlayerInfo is one leaderboard row.

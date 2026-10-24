@@ -34,6 +34,7 @@ type Game struct {
 	Seats     [2]string // session tokens, "" for AI seats
 	Accounts  [2]int64  // player accounts, 0 = guest or AI
 	Rated     bool
+	AILevel   int // match.Config.AILevel
 	Moves     []string
 	Remaining [2]time.Duration // zero until the first move
 }
@@ -49,6 +50,7 @@ type record struct {
 	Seats []string `json:"seats,omitempty"`
 	Acc   []int64  `json:"acc,omitempty"` // accounts, start records only
 	Rated bool     `json:"rated,omitempty"`
+	Lvl   int      `json:"lvl,omitempty"` // AI level, start records only
 	UCI   string   `json:"uci,omitempty"`
 	W     int64    `json:"w,omitempty"` // clocks after the move, ms
 	B     int64    `json:"b,omitempty"`
@@ -116,7 +118,7 @@ func (lg *liveGames) apply(r record) error {
 			lg.order = append(lg.order, r.ID)
 		}
 		g := &Game{
-			ID: r.ID, FEN: r.FEN, AI: [2]bool(r.AI), Seats: [2]string(r.Seats), Rated: r.Rated,
+			ID: r.ID, FEN: r.FEN, AI: [2]bool(r.AI), Seats: [2]string(r.Seats), Rated: r.Rated, AILevel: r.Lvl,
 			TC: match.TimeControl{Base: ms(r.TC[0]), Inc: ms(r.TC[1]), Delay: ms(r.TC[2])},
 		}
 		if len(r.Acc) == 2 { // logs written before accounts existed have none
@@ -200,7 +202,9 @@ func compact(path string, games []Game) (int64, error) {
 	w := bufio.NewWriter(cw)
 	enc := json.NewEncoder(w)
 	for _, g := range games {
-		enc.Encode(startRecord(g.ID, g.FEN, g.TC, g.AI, g.Seats, g.Accounts, g.Rated))
+		r := startRecord(g.ID, g.FEN, g.TC, g.AI, g.Seats, g.Accounts, g.Rated)
+		r.Lvl = g.AILevel
+		enc.Encode(r)
 		for i, uci := range g.Moves {
 			r := record{K: "move", ID: g.ID, UCI: uci}
 			if i == len(g.Moves)-1 { // only the latest clocks matter
@@ -301,7 +305,9 @@ func (l *Log) append(r record) {
 
 func (l *Log) Started(g match.GameView) {
 	c := g.Config
-	l.append(startRecord(g.ID, c.FEN, c.TC, c.AI, c.Seats, c.Accounts, c.Rated))
+	r := startRecord(g.ID, c.FEN, c.TC, c.AI, c.Seats, c.Accounts, c.Rated)
+	r.Lvl = c.AILevel
+	l.append(r)
 }
 
 func (l *Log) Moved(g match.GameView) {

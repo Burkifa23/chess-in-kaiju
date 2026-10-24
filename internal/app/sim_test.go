@@ -334,3 +334,18 @@ func TestRejoinResendsColour(t *testing.T) {
 	}
 	b2.expect("state")
 }
+
+func TestQueueAIWithLevel(t *testing.T) {
+	s, ctx := newServer(t)
+	c := connect(t, s, ctx)
+	c.hello("")
+	c.send(network.Msg{T: "queue", Mode: "ai", TC: "5+0", Level: 9})
+	c.expect("error")
+	c.send(network.Msg{T: "queue", Mode: "ai", TC: "5+0", Level: 1})
+	m := c.start()
+	c.send(network.Msg{T: "move", UCI: m.Legal[0]})
+	c.expect("state") // our move
+	if r := c.expect("state"); r.Turn != 0 || r.Last == "" {
+		t.Fatalf("level-1 AI did not reply: %+v", r.State)
+	}
+}

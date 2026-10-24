@@ -211,3 +211,20 @@ func TestRatedGameKeepsAccountsAcrossReopen(t *testing.T) {
 		t.Fatalf("%+v", games)
 	}
 }
+
+func TestAILevelSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	l, _ := open(t, dir)
+	g := view("lv", nil, 1, 1)
+	g.Config.AILevel = 2
+	l.Started(g)
+	l.Close()
+	// The first reopen reads the original log and compacts it; the second reads the compacted file.
+	for range 2 {
+		l2, games := open(t, dir)
+		l2.Close()
+		if len(games) != 1 || games[0].AILevel != 2 {
+			t.Fatalf("%+v", games)
+		}
+	}
+}

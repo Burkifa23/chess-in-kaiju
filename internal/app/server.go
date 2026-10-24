@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -104,14 +105,18 @@ func (s *Server) HandlePeer(ctx context.Context, p *network.Peer) {
 	}
 	old := sess.peer
 	sess.peer, sess.states = p, states
-	room, seat := sess.room, sess.seat
+	room, seat, acct := sess.room, sess.seat, sess.account
 	s.mu.Unlock()
 	defer s.detach(sess, states)
 	if old != nil {
 		old.Close() // the same token connected again: the newest connection wins
 	}
 
-	p.Write(network.Msg{T: "welcome", Token: sess.token})
+	welcome := network.Msg{T: "welcome", Token: sess.token}
+	if acct.ID != 0 { // a reconnect of a logged-in session: say so
+		welcome.Name, welcome.Rating = acct.Name, math.Round(acct.Rating)
+	}
+	p.Write(welcome)
 	if room != nil && !isDone(room) {
 		// Rejoin: a restarted client knows only its token, so say again
 		// which side it plays; the room then resends the full state.
@@ -193,6 +198,10 @@ func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m ne
 		p.Write(errMsg(`mode must be "ai" or "pvp"`))
 		return
 	}
+	if m.Level < 0 || m.Level > 5 || (m.Level > 0 && m.Mode != "ai") {
+		p.Write(errMsg("level is 1-5, for games against the AI"))
+		return
+	}
 	if m.Rated && (m.Mode != "pvp" || s.cfg.Accounts == nil) {
 		p.Write(errMsg("rated games are player-vs-player, on a server with accounts"))
 		return
@@ -224,7 +233,7 @@ func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m ne
 		return
 	}
 	// ponytail: the human is always white against the AI.
-	cfg, seats := match.Config{TC: tc, AI: [2]bool{false, true}}, [2]*session{sess, nil}
+	cfg, seats := match.Config{TC: tc, AI: [2]bool{false, true}, AILevel: m.Level}, [2]*session{sess, nil}
 	if m.Mode == "pvp" {
 		other := s.waiting[tc]
 		if other == nil {
@@ -363,14 +372,30 @@ func (s *Server) analyze(ctx context.Context, sess *session, p *network.Peer, m 
 		defer done()
 		actx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
-		var r ai.Result
-		if !ai.WithSlot(actx, func(srch *ai.Searcher) { r = srch.Analyze(actx, pos, 64, nil) }) {
+		var lines []ai.Result
+		ok := ai.WithSlot(actx, func(srch *ai.Searcher) {
+			if m.MultiPV > 1 {
+				lines = srch.AnalyzeMulti(actx, pos, 64, min(m.MultiPV, 8), nil)
+			} else {
+				lines = []ai.Result{srch.Analyze(actx, pos, 64, nil)}
+			}
+		})
+		if !ok || len(lines) == 0 {
 			p.Write(errMsg("analysis timed out waiting for the engine"))
 			return
 		}
-		reply := network.Msg{T: "analysis", UCI: r.Best.String(), Score: r.ScoreCP, Mate: r.Mate, Depth: r.Depth}
-		for _, mv := range r.PV {
-			reply.PV = append(reply.PV, mv.String())
+		pv := func(r ai.Result) (out []string) {
+			for _, mv := range r.PV {
+				out = append(out, mv.String())
+			}
+			return out
+		}
+		r := lines[0]
+		reply := network.Msg{T: "analysis", UCI: r.Best.String(), Score: r.ScoreCP, Mate: r.Mate, Depth: r.Depth, PV: pv(r)}
+		if m.MultiPV > 1 {
+			for _, l := range lines {
+				reply.Lines = append(reply.Lines, network.LineInfo{UCI: l.Best.String(), Score: l.ScoreCP, Mate: l.Mate, PV: pv(l)})
+			}
 		}
 		p.Write(reply)
 	}()
@@ -432,7 +457,7 @@ func (s *Server) Restore(ctx context.Context, games []store.Game) int {
 	for _, g := range games {
 		cfg := match.Config{
 			ID: g.ID, FEN: g.FEN, TC: g.TC, AI: g.AI, Seats: g.Seats, AIDepth: s.cfg.AIDepth,
-			Accounts: g.Accounts, Rated: g.Rated,
+			Accounts: g.Accounts, Rated: g.Rated, AILevel: g.AILevel,
 			Observer: s.cfg.Observer, Moves: g.Moves, Remaining: g.Remaining, Restored: true,
 		}
 		room, err := match.New(cfg)

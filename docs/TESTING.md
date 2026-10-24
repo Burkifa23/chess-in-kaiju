@@ -264,7 +264,13 @@ in `logic.go` and `netclient.go` and is tested:
   - reconnects with its token and answers pings, against a fake server;
   - reports `session_lost` when the server no longer knows the token;
   - drops a silent (half-open) connection;
-  - keeps its token in a file, so a restarted client rejoins.
+  - keeps its token in a file, so a restarted client rejoins;
+  - saves the new token from `account` (sign-in rotates it) and reconnects with it;
+  - dials TLS, against a listener with a throwaway self-signed certificate.
+- the menu's AI level (1–5, out-of-range ignored) and the screen choice for the
+  login, history and replay views (a running game always wins)
+- replay stepping, clamped at both ends, and the hint text with several lines
+- the HUD template for every screen, including that every `onclick` names a registered handler
 - the GLB reader:
   - reads the real Polycam scan: vertex and index counts, unit normals, the albedo JPEG;
   - computes the right normal for a synthetic triangle;
@@ -277,15 +283,20 @@ See the manual checklist below.
 
 After `scripts/build-client.ps1` (see [BUILD.md](BUILD.md)):
 
-1. Start the server and the client. The title shows "press A to play the AI...".
+1. Start the server and the client. The menu shows the time controls and the AI levels.
 2. Press **A**:
    - The board and pieces appear, and the scan stands behind the board.
    - Click e2, then e4. The AI answers within a couple of seconds and the clocks tick.
-   - Press **H**: one move lights up blue, and the title shows its evaluation.
+   - Press **H**: one move lights up blue, and the panel shows its evaluation.
 3. Close the client window and start it again. You are back in the same game, with the same colour.
 4. Start a second client from a *copy* of `bin/client` (each copy keeps its own token), and press **P** in both:
    - One window gets white and the other black.
    - The black window shows the board from black's side.
-5. Offer a draw (**D**) in one window. The other's title says "draw offered". Press **D** there and the game ends agreed.
-6. Kill the server mid-game (`taskkill /F /IM kaiju-server.exe`): the title shows "connection lost".
+5. Offer a draw (**D**) in one window. The other window says "draw offered: press Draw to accept". Press **D** there and the game ends agreed.
+6. Pick **Beginner**, press **A** and play a few moves: the AI plays noticeably weaker
+   than at **Master**. Press **H**: the panel lists the best move and two alternatives.
+7. Back in the menu, **Log in / Register**, type a name and password, **Register**:
+   the menu shows the name and 1500. Finish a game, then **History**: it is listed.
+   Click it and step through it with ← and →.
+8. Kill the server mid-game (`taskkill /F /IM kaiju-server.exe`): the panel shows "connection lost, reconnecting...".
    Start it again with the same `-data-dir`. The client reconnects into the same position, with the same clocks.

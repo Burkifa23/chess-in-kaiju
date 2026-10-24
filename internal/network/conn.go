@@ -6,6 +6,7 @@ package network
 import (
 	"context"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -34,7 +35,41 @@ type Msg struct {
 	Depth int      `json:"depth,omitempty"`
 	PV    []string `json:"pv,omitempty"`
 
+	// accounts: register/login request, account/rating replies, history,
+	// game and leaderboard queries and replies.
+	Name     string       `json:"name,omitempty"`
+	Password string       `json:"password,omitempty"`
+	Rated    bool         `json:"rated,omitempty"`
+	Rating   float64      `json:"rating,omitempty"`
+	GameID   string       `json:"game_id,omitempty"`
+	Page     int          `json:"page,omitempty"`
+	Games    []GameInfo   `json:"games,omitempty"`
+	Players  []PlayerInfo `json:"players,omitempty"`
+	PGN      string       `json:"pgn,omitempty"`
+	White    string       `json:"white,omitempty"` // game reply: names ("" = guest or AI)
+	Black    string       `json:"black,omitempty"`
+	Moves    []string     `json:"moves,omitempty"` // game reply: UCI from the start position in fen
+
 	*match.State
+}
+
+// GameInfo is one row of a player's game history.
+type GameInfo struct {
+	ID          string `json:"id"`
+	White       string `json:"white"` // "" = guest or AI
+	Black       string `json:"black"`
+	TC          string `json:"tc"`
+	Result      string `json:"result"`
+	Termination string `json:"termination"`
+	Rated       bool   `json:"rated"`
+	Ended       int64  `json:"ended"` // unix seconds
+}
+
+// PlayerInfo is one leaderboard row.
+type PlayerInfo struct {
+	Name   string  `json:"name"`
+	Rating float64 `json:"rating"`
+	RD     float64 `json:"rd"`
 }
 
 type Heartbeat struct {
@@ -52,6 +87,7 @@ type Peer struct {
 	Send   chan<- Msg
 	Closed <-chan struct{}
 	Close  func() // flush queued messages, then hang up; safe to call more than once
+	Addr   string // remote address, for per-client limits
 }
 
 // Write queues m, or returns false if the peer has gone.
@@ -139,11 +175,13 @@ func WrapCodec(ctx context.Context, c net.Conn, hb Heartbeat, codec Codec) *Peer
 		}
 	}()
 
-	return &Peer{Recv: recv, Send: send, Closed: closed, Close: closeFn}
+	return &Peer{Recv: recv, Send: send, Closed: closed, Close: closeFn, Addr: c.RemoteAddr().String()}
 }
 
-// Serve accepts connections until ctx ends, running handle for each in its own goroutine.
-func Serve(ctx context.Context, ln net.Listener, hb Heartbeat, handle func(*Peer)) error {
+// Serve accepts connections until ctx ends, running handle for each in its
+// own goroutine. Connections from a trusted proxy must start with a PROXY v2
+// header naming the real client (see proxy.go); nil trusts nobody.
+func Serve(ctx context.Context, ln net.Listener, hb Heartbeat, trustedProxies []netip.Prefix, handle func(*Peer)) error {
 	go func() { <-ctx.Done(); ln.Close() }()
 	for {
 		c, err := ln.Accept()
@@ -153,6 +191,15 @@ func Serve(ctx context.Context, ln net.Listener, hb Heartbeat, handle func(*Peer
 			}
 			return err
 		}
-		go handle(Wrap(ctx, c, hb))
+		go func() {
+			addr, err := proxyAddr(c, trustedProxies)
+			if err != nil {
+				c.Close()
+				return
+			}
+			p := Wrap(ctx, c, hb)
+			p.Addr = addr
+			handle(p)
+		}()
 	}
 }

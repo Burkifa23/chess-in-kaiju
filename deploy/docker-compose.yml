@@ -1,0 +1,36 @@
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    # Believe client addresses (PROXY header, X-Forwarded-For) only from
+    # Docker's private networks, i.e. from Caddy: the ports are not published.
+    command: ["-trusted-proxies=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"]
+    stop_grace_period: 30s # time to finish writing the crash log and database
+    volumes:
+      - chess-data:/data
+    # Not published: only Caddy talks to it.
+    expose: ["7777", "7778"]
+    # ponytail: no in-image healthcheck (distroless has no shell); Caddy and
+    # restart: unless-stopped cover a crashed server, which recovers its games.
+
+  caddy:
+    build:
+      context: .
+      dockerfile: Caddy.Dockerfile
+    restart: unless-stopped
+    depends_on: [server]
+    environment:
+      CHESS_DOMAIN: ${CHESS_DOMAIN:?set CHESS_DOMAIN in deploy/.env}
+    ports:
+      - "80:80"     # Let's Encrypt challenges and redirect
+      - "443:443"   # wss://
+      - "7443:7443" # TLS TCP for the desktop client
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+
+volumes:
+  chess-data:
+  caddy-data:

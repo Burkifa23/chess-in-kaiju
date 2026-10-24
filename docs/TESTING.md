@@ -136,6 +136,44 @@ the real protocol with scripted clients, and covers:
   The position and clocks are identical, and play continues.
   - A game that can't be restored is skipped, and the others still come back.
 
+### Accounts and ratings: `internal/accounts`, `internal/app`
+
+- **Store.**
+  - register and login, including names in any case;
+  - wrong password and unknown name both give the same error;
+  - name and password rules, duplicate names;
+  - salted hashes: two players with the same password store different hashes;
+  - reopening keeps the data, and migrations don't re-run.
+- **Glicko-2.** The exact worked example from Glickman's paper (1464.06 / 151.52 / 0.05999).
+  Also checked: a period with no games only widens RD, and a win, a loss and a draw move the rating symmetrically.
+- **Recording.**
+  - A rated game updates both players in one transaction, and the callback sees the stored values.
+  - Unrated games and games against a guest leave ratings alone; guest-only games are not stored.
+  - History is newest first and paged, and the leaderboard lists only players with rated games.
+- **Over the wire (`accounts_test.go`):**
+  - register and login, including duplicates and wrong passwords;
+  - accounts disabled when no database is configured;
+  - login rate limiting;
+  - rated play needs a login, and the rated and unrated queues stay separate;
+  - **a full rated game**: both players get their new rating, the game shows in history,
+    its PGN can be fetched, and the leaderboard orders them.
+- **The rated queue's window** is unit-tested with an injected clock: it widens on schedule, and the closest pair is matched first.
+- **Crash.** A rated game interrupted by a crash finishes rated after the restart, with the players still signed in.
+
+### Deployment: `cmd/loadclient`, `deploy/`
+
+`cmd/loadclient` plays random games against a running server, over TCP, TLS or `wss://`, and prints p50/p99 move round trips.
+`internal/loadgen` holds its player logic, shared with the load test, and has its own quick test.
+
+The deploy setup was checked without Docker:
+1. The static Linux build cross-compiles.
+2. `caddy validate` passes on `deploy/Caddyfile`, using Caddy built with `caddy-l4`.
+3. The same setup was run locally (Caddy's internal CA) and played through:
+   - TLS TCP: p99 7.7 ms;
+   - `wss://`: p99 9.9 ms, with 20 players.
+
+See [deploy/README.md](../deploy/README.md) for the cross-region measurement.
+
 ### Load: `TestManyRooms`
 
 `TestManyRooms` is the PRD scalability target: **5,000 concurrent rooms on 4 cores
@@ -167,7 +205,10 @@ move round trip over 610227 samples: p50 0s, p99 511µs
 The p50 shows as 0 because it is below Windows' ~0.5 ms clock resolution.
 Inside a full `go test ./...` the other test packages compete for CPU. The latest such run measured
 p50 0.53 ms and p99 7.0 ms, with GC at 0.46%: still under the limit, but with less margin.
-For a clean number, run the load test alone.
+For a clean number, run the load test alone, and never two at once: two copies of this test (from
+two terminals or sessions) mean 20,000 connections competing for the CPU, and p99 jumps into whole seconds.
+After the move to Go 1.26 the measured p99 is about 1-4 ms with the crash log on, against 0.5 ms on Go 1.24's
+runtime defaults. That is still well inside the 10 ms target.
 
 The PRD's **50 ms global** target depends on the network path, so loopback can't measure it.
 To check it, run the server in one region and this test's client half (the child process,

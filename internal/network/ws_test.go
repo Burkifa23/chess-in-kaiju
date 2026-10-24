@@ -25,7 +25,7 @@ func echoWS(t *testing.T, origins []string) string {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go ServeWS(ctx, ln, Heartbeat{Ping: time.Hour, Timeout: time.Hour}, origins, func(p *Peer) {
+	go ServeWS(ctx, ln, Heartbeat{Ping: time.Hour, Timeout: time.Hour}, origins, nil, func(p *Peer) {
 		for m := range p.Recv {
 			p.Write(Msg{T: "echo", UCI: m.UCI, State: &match.State{FEN: m.UCI, Legal: []string{"a", "b"}}})
 		}

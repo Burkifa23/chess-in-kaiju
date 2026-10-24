@@ -1,0 +1,15 @@
+# The server image needs only go.mod, go.sum, cmd/ and internal/.
+# Keep the rest out of the build context: it is large (the Kaiju engine) or
+# secret (data/ holds session tokens and password hashes).
+.git
+.claude
+third_party
+client
+source
+textures
+bin
+data
+pgn
+docs
+deploy
+*.exe

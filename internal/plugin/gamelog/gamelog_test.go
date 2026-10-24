@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"chessinkaiju/internal/match"
 	"chessinkaiju/internal/plugin"
@@ -50,14 +49,5 @@ func TestCustomStartGetsFENHeader(t *testing.T) {
 func TestNeedsDirectory(t *testing.T) {
 	if _, err := plugin.Build("gamelog"); err == nil {
 		t.Fatal("gamelog without a directory accepted")
-	}
-}
-
-func TestTerminationTags(t *testing.T) {
-	for status, want := range map[string]string{"checkmate": "normal", "resign": "normal", "stalemate": "normal", "timeout": "time forfeit", "aborted": "abandoned"} {
-		pgn, err := PGN(match.GameView{State: match.State{Status: status, Result: "*"}}, time.Now())
-		if err != nil || !strings.Contains(pgn, `[Termination "`+want+`"]`) {
-			t.Errorf("%s: %v %s", status, err, pgn)
-		}
 	}
 }

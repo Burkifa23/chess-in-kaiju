@@ -96,7 +96,7 @@ func TestScholarsMateOverWebSocket(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			s := New(Config{})
-			go network.ServeWS(ctx, ln, network.Heartbeat{Ping: 50 * time.Millisecond, Timeout: 2 * time.Second}, nil,
+			go network.ServeWS(ctx, ln, network.Heartbeat{Ping: 50 * time.Millisecond, Timeout: 2 * time.Second}, nil, nil,
 				func(p *network.Peer) { s.HandlePeer(ctx, p) })
 			url := "ws://" + ln.Addr().String() + "/ws"
 

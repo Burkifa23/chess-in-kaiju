@@ -34,10 +34,10 @@ git submodule update --init --recursive
 
 ## 1. The server
 
-### Prerequisite: Go 1.24 or newer
+### Prerequisite: Go 1.26 or newer
 
 ```powershell
-go version          # expect: go version go1.24.x windows/amd64 (or newer)
+go version          # expect: go version go1.26.x windows/amd64 (or newer)
 ```
 
 If that fails, install Go from <https://go.dev/dl/>. On Windows, pick the
@@ -66,6 +66,9 @@ Flags:
 | `-ws-addr`    | `:7778` | WebSocket address (path `/ws`); `-ws-addr=` (empty) turns it off |
 | `-ws-origins` |         | extra hosts browsers may connect from, comma-separated (the server's own host is always allowed) |
 | `-data-dir`   | `data`  | where the crash-recovery log lives; `-data-dir=` (empty) turns persistence off. The log holds session tokens: keep it out of synced folders |
+| `-db`         | `data/chess.db` | SQLite database of accounts, ratings and finished games; `-db=` (empty) runs guests-only |
+| `-backup`     |         | write a consistent copy of the `-db` database to this new file and exit. Safe while a server is running |
+| `-trusted-proxies` |    | CIDRs of reverse proxies (e.g. Caddy) whose PROXY headers and `X-Forwarded-For` give the real player address. Leave empty when players connect directly |
 | `-plugins`    |         | plugins to enable, e.g. `gamelog:./pgn,bookonly:book.txt` (see ARCHITECTURE.md) |
 | `-ai-depth`   | `6`     | maximum AI search depth; the AI also respects its clock |
 | `-gogc`       | `200`   | Go GC target; see `app.DefaultGCPercent` and TESTING.md |

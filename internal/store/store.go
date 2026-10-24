@@ -32,6 +32,8 @@ type Game struct {
 	TC        match.TimeControl
 	AI        [2]bool
 	Seats     [2]string // session tokens, "" for AI seats
+	Accounts  [2]int64  // player accounts, 0 = guest or AI
+	Rated     bool
 	Moves     []string
 	Remaining [2]time.Duration // zero until the first move
 }
@@ -45,6 +47,8 @@ type record struct {
 	TC    []int64  `json:"tc,omitempty"` // base, inc, delay in ms
 	AI    []bool   `json:"ai,omitempty"`
 	Seats []string `json:"seats,omitempty"`
+	Acc   []int64  `json:"acc,omitempty"` // accounts, start records only
+	Rated bool     `json:"rated,omitempty"`
 	UCI   string   `json:"uci,omitempty"`
 	W     int64    `json:"w,omitempty"` // clocks after the move, ms
 	B     int64    `json:"b,omitempty"`
@@ -111,10 +115,14 @@ func (lg *liveGames) apply(r record) error {
 		if lg.byID[r.ID] == nil {
 			lg.order = append(lg.order, r.ID)
 		}
-		lg.byID[r.ID] = &Game{
-			ID: r.ID, FEN: r.FEN, AI: [2]bool(r.AI), Seats: [2]string(r.Seats),
+		g := &Game{
+			ID: r.ID, FEN: r.FEN, AI: [2]bool(r.AI), Seats: [2]string(r.Seats), Rated: r.Rated,
 			TC: match.TimeControl{Base: ms(r.TC[0]), Inc: ms(r.TC[1]), Delay: ms(r.TC[2])},
 		}
+		if len(r.Acc) == 2 { // logs written before accounts existed have none
+			g.Accounts = [2]int64(r.Acc)
+		}
+		lg.byID[r.ID] = g
 	case "move":
 		if g := lg.byID[r.ID]; g != nil {
 			g.Moves = append(g.Moves, r.UCI)
@@ -192,7 +200,7 @@ func compact(path string, games []Game) (int64, error) {
 	w := bufio.NewWriter(cw)
 	enc := json.NewEncoder(w)
 	for _, g := range games {
-		enc.Encode(startRecord(g.ID, g.FEN, g.TC, g.AI, g.Seats))
+		enc.Encode(startRecord(g.ID, g.FEN, g.TC, g.AI, g.Seats, g.Accounts, g.Rated))
 		for i, uci := range g.Moves {
 			r := record{K: "move", ID: g.ID, UCI: uci}
 			if i == len(g.Moves)-1 { // only the latest clocks matter
@@ -218,9 +226,13 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func startRecord(id, fen string, tc match.TimeControl, ai [2]bool, seats [2]string) record {
-	return record{K: "start", ID: id, FEN: fen, AI: ai[:], Seats: seats[:],
+func startRecord(id, fen string, tc match.TimeControl, ai [2]bool, seats [2]string, acc [2]int64, rated bool) record {
+	r := record{K: "start", ID: id, FEN: fen, AI: ai[:], Seats: seats[:], Rated: rated,
 		TC: []int64{tc.Base.Milliseconds(), tc.Inc.Milliseconds(), tc.Delay.Milliseconds()}}
+	if acc != [2]int64{} {
+		r.Acc = acc[:]
+	}
+	return r
 }
 
 func ms(n int64) time.Duration { return time.Duration(n) * time.Millisecond }
@@ -289,7 +301,7 @@ func (l *Log) append(r record) {
 
 func (l *Log) Started(g match.GameView) {
 	c := g.Config
-	l.append(startRecord(g.ID, c.FEN, c.TC, c.AI, c.Seats))
+	l.append(startRecord(g.ID, c.FEN, c.TC, c.AI, c.Seats, c.Accounts, c.Rated))
 }
 
 func (l *Log) Moved(g match.GameView) {

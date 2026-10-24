@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"chessinkaiju/internal/accounts"
 	"chessinkaiju/internal/engine"
 	"chessinkaiju/internal/engine/ai"
 	"chessinkaiju/internal/match"
@@ -21,8 +22,9 @@ import (
 )
 
 type Config struct {
-	AIDepth  int            // 0 = match default
-	Observer match.Observer // plugins and persistence; nil = none
+	AIDepth  int             // 0 = match default
+	Observer match.Observer  // plugins and persistence; nil = none
+	Accounts *accounts.Store // players, ratings and history; nil = guests only
 }
 
 // DefaultGCPercent is the server's GOGC. The live heap is small (~85 MB at
@@ -40,6 +42,8 @@ type Server struct {
 	rooms    sync.WaitGroup
 	analyses chan struct{} // server-wide analysis budget, so hints can't starve AI games
 	closing  bool          // set by Wait: no new rooms during shutdown
+	rated    map[match.TimeControl]*ratedQueue
+	limits   limiter // login/register attempts
 }
 
 type session struct {
@@ -51,17 +55,32 @@ type session struct {
 	fen       string           // latest position seen, for "analyze" without a fen
 	analyzing bool             // one analysis in flight per session
 	vsHuman   bool             // the current room's opponent is a person: no engine help
+	account   accounts.Player  // ID 0 = guest
 }
 
 func New(cfg Config) *Server {
-	return &Server{
+	s := &Server{
 		cfg:      cfg,
 		sessions: map[string]*session{},
 		waiting:  map[match.TimeControl]*session{},
 		// A quarter of the search slots (at least one) may analyse at once;
 		// the rest stay free for AI games, whose clocks are running.
 		analyses: make(chan struct{}, max(1, ai.SlotCap()/4)),
+		rated:    map[match.TimeControl]*ratedQueue{},
+		limits:   limiter{buckets: map[string]*bucket{}},
 	}
+	if cfg.Accounts != nil {
+		// The recorder goes first: a finished game is in the database before
+		// the crash log forgets it, so a crash in between can't lose a result.
+		// (A replayed end is harmless: recording a game twice is a no-op.)
+		rec := cfg.Accounts.Recorder(s.notifyRatings)
+		if cfg.Observer != nil {
+			s.cfg.Observer = match.Multi(rec, cfg.Observer)
+		} else {
+			s.cfg.Observer = rec
+		}
+	}
+	return s
 }
 
 // HandlePeer serves one connection until it closes. The first message must be hello.
@@ -124,6 +143,9 @@ func (s *Server) handle(ctx context.Context, sess *session, p *network.Peer, m n
 	case "queue":
 		s.queue(ctx, sess, p, m)
 		return
+	case "register", "login", "history", "game", "leaderboard":
+		s.accountRequest(sess, p, m)
+		return
 	case "analyze":
 		s.analyze(ctx, sess, p, m)
 		return
@@ -158,7 +180,7 @@ func isDone(r *match.Room) bool {
 	}
 }
 
-// queue starts a game or joins the waiting list. Checking that the session
+// queue starts a game or joins a waiting list. Checking that the session
 // is free, pairing, and seating happen under one lock, so a session can
 // never be waiting twice or sit in two rooms.
 func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m network.Msg) {
@@ -171,16 +193,34 @@ func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m ne
 		p.Write(errMsg(`mode must be "ai" or "pvp"`))
 		return
 	}
+	if m.Rated && (m.Mode != "pvp" || s.cfg.Accounts == nil) {
+		p.Write(errMsg("rated games are player-vs-player, on a server with accounts"))
+		return
+	}
 
 	s.mu.Lock()
-	if s.closing {
+	switch {
+	case s.closing:
 		s.mu.Unlock()
 		p.Write(errMsg("server is shutting down"))
 		return
-	}
-	if s.busy(sess) {
+	case s.busy(sess):
 		s.mu.Unlock()
 		p.Write(errMsg("already queued or in a game"))
+		return
+	case m.Rated && sess.account.ID == 0:
+		s.mu.Unlock()
+		p.Write(errMsg("log in to play rated games"))
+		return
+	case m.Rated && s.accountBusy(sess):
+		s.mu.Unlock()
+		p.Write(errMsg("this account is already queued or playing elsewhere"))
+		return
+	case m.Rated:
+		s.ratedQueue(tc).add(sess, sess.account.Rating, time.Now())
+		queued(p)
+		s.mu.Unlock()
+		s.matchRated(ctx) // the new player may already fit someone's window
 		return
 	}
 	// ponytail: the human is always white against the AI.
@@ -189,37 +229,66 @@ func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m ne
 		other := s.waiting[tc]
 		if other == nil {
 			s.waiting[tc] = sess
+			queued(p)
 			s.mu.Unlock()
-			p.Write(network.Msg{T: "queued"})
 			return
 		}
 		delete(s.waiting, tc)
 		cfg, seats = match.Config{TC: tc}, [2]*session{other, sess} // first in the queue plays white
 	}
-	cfg.ID, cfg.AIDepth, cfg.Observer = newToken(), s.cfg.AIDepth, s.cfg.Observer
-	for c, ss := range seats {
-		if ss != nil {
-			cfg.Seats[c] = ss.token
-		}
-	}
-	room, err := match.New(cfg)
+	g, err := s.seatLocked(cfg, seats)
+	s.mu.Unlock()
 	if err != nil { // only a bad time control can fail, and ParseTC checked it
-		s.mu.Unlock()
 		p.Write(errMsg(err.Error()))
 		return
 	}
-	var peers [2]*network.Peer
-	var inboxes [2]chan match.State
+	g.launch(ctx, s)
+}
+
+// queued tells p it is waiting. It is sent under s.mu, before anyone can
+// pair with p, so "queued" can never arrive after that game's "start".
+func queued(p *network.Peer) {
+	select {
+	case p.Send <- network.Msg{T: "queued"}:
+	default: // a full outbox: the "start" that follows says it all
+	}
+}
+
+// seated is a room whose sessions have been seated but not yet told.
+type seated struct {
+	room    *match.Room
+	seats   [2]*session
+	peers   [2]*network.Peer
+	inboxes [2]chan match.State
+}
+
+// seatLocked creates the room for cfg and seats the sessions (nil = AI).
+// The caller holds s.mu and calls launch after unlocking.
+func (s *Server) seatLocked(cfg match.Config, seats [2]*session) (*seated, error) {
+	cfg.ID, cfg.AIDepth, cfg.Observer = newToken(), s.cfg.AIDepth, s.cfg.Observer
+	for c, ss := range seats {
+		if ss != nil {
+			cfg.Seats[c], cfg.Accounts[c] = ss.token, ss.account.ID
+		}
+	}
+	room, err := match.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	g := &seated{room: room, seats: seats}
 	for c, ss := range seats {
 		if ss != nil {
 			ss.room, ss.seat, ss.vsHuman = room, engine.Color(c), !cfg.AI[c^1]
-			peers[c], inboxes[c] = ss.peer, ss.states
+			g.peers[c], g.inboxes[c] = ss.peer, ss.states
 		}
 	}
 	s.rooms.Add(1) // under the lock that Wait takes, so shutdown can't miss this room
-	s.mu.Unlock()
+	return g, nil
+}
 
-	for c, pp := range peers {
+// launch tells the players their colours and starts the room.
+func (g *seated) launch(ctx context.Context, s *Server) {
+	for c, pp := range g.peers {
 		if pp != nil {
 			select { // never stall this player on the opponent's slow socket
 			case pp.Send <- network.Msg{T: "start", Color: [2]string{"white", "black"}[c]}:
@@ -227,10 +296,10 @@ func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m ne
 			}
 		}
 	}
-	s.run(ctx, room, seats)
-	for c, in := range inboxes {
+	s.run(ctx, g.room, g.seats)
+	for c, in := range g.inboxes {
 		if in != nil {
-			room.Do(match.Action{Kind: match.Join, Seat: engine.Color(c), Out: in})
+			g.room.Do(match.Action{Kind: match.Join, Seat: engine.Color(c), Out: in})
 		}
 	}
 }
@@ -307,6 +376,17 @@ func (s *Server) analyze(ctx context.Context, sess *session, p *network.Peer, m 
 	}()
 }
 
+// accountBusy reports whether another session of sess's account is waiting
+// or in a live game. Caller holds s.mu.
+func (s *Server) accountBusy(sess *session) bool {
+	for _, o := range s.sessions {
+		if o != sess && o.account.ID == sess.account.ID && s.busy(o) {
+			return true
+		}
+	}
+	return false
+}
+
 // busy reports whether sess is waiting or in a live game. Caller holds s.mu.
 func (s *Server) busy(sess *session) bool {
 	if sess.room != nil && !isDone(sess.room) {
@@ -314,6 +394,11 @@ func (s *Server) busy(sess *session) bool {
 	}
 	for _, w := range s.waiting {
 		if w == sess {
+			return true
+		}
+	}
+	for _, q := range s.rated {
+		if q.has(sess) {
 			return true
 		}
 	}
@@ -347,6 +432,7 @@ func (s *Server) Restore(ctx context.Context, games []store.Game) int {
 	for _, g := range games {
 		cfg := match.Config{
 			ID: g.ID, FEN: g.FEN, TC: g.TC, AI: g.AI, Seats: g.Seats, AIDepth: s.cfg.AIDepth,
+			Accounts: g.Accounts, Rated: g.Rated,
 			Observer: s.cfg.Observer, Moves: g.Moves, Remaining: g.Remaining, Restored: true,
 		}
 		room, err := match.New(cfg)
@@ -360,6 +446,11 @@ func (s *Server) Restore(ctx context.Context, games []store.Game) int {
 		for c, tok := range g.Seats {
 			if tok != "" && !g.AI[c] {
 				seats[c] = &session{token: tok, room: room, seat: engine.Color(c), vsHuman: !g.AI[c^1]}
+				if id := g.Accounts[c]; id != 0 && s.cfg.Accounts != nil {
+					if pl, err := s.cfg.Accounts.PlayerByID(id); err == nil {
+						seats[c].account = pl // still logged in after the restart
+					}
+				}
 				s.sessions[tok] = seats[c]
 			}
 		}
@@ -396,6 +487,9 @@ func (s *Server) detach(sess *session, states chan match.State) {
 		if w == sess {
 			delete(s.waiting, tc)
 		}
+	}
+	for _, q := range s.rated {
+		q.remove(sess)
 	}
 	room, seat := sess.room, sess.seat
 	if room == nil {

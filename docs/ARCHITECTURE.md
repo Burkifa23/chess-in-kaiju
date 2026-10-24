@@ -9,6 +9,7 @@ cmd/kaiju-server        main: flags, listeners, plugins, crash log, signal handl
   └─ internal/app       sessions (reconnect tokens), matchmaking, analysis, room lifecycle, restore
        ├─ internal/network   TCP and WebSocket transports, JSON and CBOR codecs, heartbeat
        ├─ internal/store     append-only crash-recovery log
+       ├─ internal/accounts  players, Glicko-2 ratings, finished games (SQLite)
        ├─ internal/plugin    compiled-in hooks (gamelog, bookonly)
        └─ internal/match     one Room goroutine per game: turns, clocks, draw rules, AI seat, observer hooks
             └─ internal/engine/ai   alpha-beta search, analysis, the shared search-slot pool
@@ -188,6 +189,11 @@ Every message has its kind in `"t"`.
 | `draw_offer` | | the offer stands until the opponent moves or accepts. Offering while the opponent's offer is pending agrees the draw |
 | `draw_accept` | | accept the opponent's offer |
 | `analyze` | `fen?`, `ms?` | ask the AI about a position: the given `fen`, or your current game. `ms` is the think time (default 1000, at most 2000). Refused during a game against a person, whatever `fen` is sent. One request at a time per player. At most a quarter of the CPUs analyse at once server-wide; beyond that the reply is `error` "analysis busy". This keeps hints from starving AI games, whose clocks are running |
+| `register` / `login` | `name`, `password` | create an account or sign in. The reply carries a **new token** for the session: the guest token stops working, so whoever held it doesn't get the account. Refused while queued or playing. Names are 3–20 of `A-Z a-z 0-9 _`, unique ignoring case; passwords need 8+ characters. Rate limits: five attempts, then one per 10 s, per player address (behind a proxy, see `-trusted-proxies`); per name, only *failed* attempts count, so nobody can lock a player out of their own password |
+| `queue` with `rated: true` | | rated player-vs-player game; needs a login. Pairs by rating: each player accepts ±100, widening by 50 every 5 s of waiting, and a pair needs both to accept. An account can't play itself, or be queued or playing in two sessions at once |
+| `history` | `name?`, `page?` | finished games of a player (yourself if no name), 20 per page, newest first |
+| `game` | `game_id` | one finished game: PGN, names, start position and moves |
+| `leaderboard` | `page?` | players who have played rated games, best first, 20 per page |
 | `pong` | | reply to `ping` |
 
 **Server → client**
@@ -200,6 +206,11 @@ Every message has its kind in `"t"`.
 | `state` | see below | full snapshot after every change |
 | `analysis` | `uci`, `score_cp`, `mate`, `depth`, `pv` | the answer to `analyze`. The best move is in `uci`. `score_cp` is in centipawns for the side to move. `mate` > 0 means the side to move mates in that many moves, and < 0 means it is mated. `pv` is the expected line |
 | `ping` | | answer with `pong`, or be dropped after 15 s of silence |
+| `account` | `token`, `name`, `rating` | signed in. Keep the new token: it replaces the old one |
+| `rating` | `name`, `rating` | your new rating after a rated game |
+| `history` | `games`: `[{id, white, black, tc, result, termination, rated, ended}]` | |
+| `game` | `game_id`, `pgn`, `white`, `black`, `fen`, `moves`, `result` | `moves` are UCI from `fen`, for replay; names are `""` for guests and the AI |
+| `leaderboard` | `players`: `[{name, rating, rd}]` | |
 | `error` | `msg` | request refused. The connection stays open, except after a bad first message |
 
 `state` fields:
@@ -218,6 +229,33 @@ Every message has its kind in `"t"`.
 | `err` | set only on the copy sent to a player whose action was refused |
 
 A malformed message, or one over 64 KB, closes the connection.
+
+## Accounts and ratings
+
+`internal/accounts` keeps everything in one SQLite file. It uses `modernc.org/sqlite`, which is pure Go,
+so the server still builds without a C compiler.
+- **Schema.** Migrations are plain SQL strings applied in order, and `PRAGMA user_version` records how many have run.
+  To change the schema, append a migration; never edit an old one.
+- **Passwords** are PBKDF2-SHA256 with 600,000 iterations and a random 16-byte salt per player,
+  compared in constant time.
+  - Each hash stores its own iteration count, so the cost can be raised later without locking anyone out.
+  - A login for an unknown name still computes a hash, so timing doesn't reveal which names exist.
+  - At most half the CPUs hash at once, so a login flood can't take the whole machine.
+- **Ratings are Glicko-2.** The implementation is checked against the worked example in Glickman's paper.
+  New players start at 1500 / RD 350.
+  - Each rated game is its own rating period. One consequence: RD doesn't grow while a player is away,
+    so a long-idle player's rating looks more certain than it is. Batch games into periods if that matters.
+  - Both players' new ratings are computed from each other's *pre-game* ratings,
+    and written in the same transaction as the game record.
+- **Finished games** are recorded by `accounts.Recorder`, an observer the server chains **before** the crash log.
+  So a game is in the database before the log forgets it, and a crash in between can't lose a result.
+  Recording the same game twice is a no-op, so a replayed end applies nothing twice.
+  - Any game with at least one account is kept, as PGN plus start position and moves.
+  - A game with one account in both seats is never rated.
+  - A game between two guests is not stored.
+  - A "rated" game against a guest is stored unrated.
+- **Crashes.** Accounts and the rated flag are in the crash log too, so a rated game interrupted by a crash
+  finishes rated after the restart, with its players still signed in.
 
 ## Rooms and clocks
 

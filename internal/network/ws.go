@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/coder/websocket"
@@ -18,7 +19,8 @@ import (
 // origins lists extra hosts allowed to connect from a browser
 // (websocket.AcceptOptions.OriginPatterns); same-host and non-browser
 // clients are always allowed.
-func ServeWS(ctx context.Context, ln net.Listener, hb Heartbeat, origins []string, handle func(*Peer)) error {
+// trustedProxies may set X-Forwarded-For (see proxy.go); nil trusts nobody.
+func ServeWS(ctx context.Context, ln net.Listener, hb Heartbeat, origins []string, trustedProxies []netip.Prefix, handle func(*Peer)) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -36,6 +38,7 @@ func ServeWS(ctx context.Context, ln net.Listener, hb Heartbeat, origins []strin
 		// NetConn makes the socket a byte stream, so the TCP machinery
 		// (heartbeat, deadlines, codecs) is reused unchanged.
 		p := WrapCodec(ctx, websocket.NetConn(ctx, c, typ), hb, codec)
+		p.Addr = forwardedAddr(r, trustedProxies)
 		handle(p)
 		<-p.Closed
 	})

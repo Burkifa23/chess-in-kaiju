@@ -1,0 +1,25 @@
+# Set CHESS_DOMAIN in .env (see deploy/README.md). Caddy gets and renews the
+# Let's Encrypt certificate for it automatically.
+{
+	layer4 {
+		# Native client: TLS on :7443, plain TCP to the server's game port.
+		# The PROXY header tells the server each player's real address
+		# (it trusts it only from Docker networks: -trusted-proxies).
+		:7443 {
+			route {
+				tls
+				proxy {
+					proxy_protocol v2
+					upstream server:7777
+				}
+			}
+		}
+	}
+}
+
+{$CHESS_DOMAIN} {
+	# Browsers and other WebSocket clients: wss://{$CHESS_DOMAIN}/ws
+	# (Caddy adds X-Forwarded-For with the player's address.)
+	reverse_proxy /ws server:7778
+	respond "Chess in Kaiju server" 200
+}

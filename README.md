@@ -7,10 +7,12 @@ Real-time multiplayer chess in Go:
 - a server that speaks TCP/JSON and WebSocket (JSON or CBOR), survives disconnects,
   and **restores games after a crash** from an append-only log
 - compiled-in Go plugins that watch, record or veto games (PGN logging ships)
+- player accounts with Glicko-2 ratings, rated matchmaking, game history and a leaderboard (SQLite)
+- a Docker + Caddy deployment with automatic TLS, for the WebSocket and the desktop client's TCP port ([deploy/README.md](deploy/README.md))
 - a native desktop client built on the [Kaiju Engine](https://github.com/KaijuEngine/kaiju)
 
 ```powershell
-go test -short ./...                      # ~2 s, no setup beyond Go 1.24
+go test -short ./...                      # ~10 s, no setup beyond Go 1.26
 go run ./cmd/kaiju-server                 # TCP :7777, WebSocket :7778/ws
 ```
 

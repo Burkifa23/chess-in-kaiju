@@ -196,3 +196,18 @@ func TestWriteErrorIsLogged(t *testing.T) {
 		t.Fatalf("no error logged: %q", buf.String())
 	}
 }
+
+// A rated game must stay rated (and keep its accounts) across a crash.
+func TestRatedGameKeepsAccountsAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	l, _ := open(t, dir)
+	g := view("r1", nil, 1, 1)
+	g.Config.Accounts, g.Config.Rated = [2]int64{7, 9}, true
+	l.Started(g)
+	l.Close()
+	l2, games := open(t, dir)
+	defer l2.Close()
+	if len(games) != 1 || games[0].Accounts != [2]int64{7, 9} || !games[0].Rated {
+		t.Fatalf("%+v", games)
+	}
+}

@@ -120,7 +120,7 @@ func TestServeAcceptsConnections(t *testing.T) {
 	got := make(chan Msg, 1)
 	done := make(chan struct{})
 	go func() {
-		Serve(ctx, ln, Heartbeat{Ping: time.Hour, Timeout: time.Hour}, func(p *Peer) { got <- <-p.Recv })
+		Serve(ctx, ln, Heartbeat{Ping: time.Hour, Timeout: time.Hour}, nil, func(p *Peer) { got <- <-p.Recv })
 		close(done)
 	}()
 	c, err := net.Dial("tcp", ln.Addr().String())

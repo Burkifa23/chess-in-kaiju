@@ -25,6 +25,8 @@ type Config struct {
 	AI       [2]bool   // which seats the engine plays
 	AIDepth  int       // 0 = default
 	Seats    [2]string // opaque per-seat ids (session tokens), carried for observers
+	Accounts [2]int64  // player account ids (0 = guest or AI), carried for observers
+	Rated    bool      // the result changes ratings; carried for observers
 	Observer Observer  // nil = none
 
 	// Restoring a game after a restart: Moves are replayed from FEN,

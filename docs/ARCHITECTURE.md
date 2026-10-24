@@ -21,16 +21,28 @@ client/kaiju            desktop client, compiled inside the Kaiju engine tree
   `strings`, `strconv` and `errors`: no networking, goroutines or I/O.
   - The position is twelve `uint64` bitboards: one per colour and piece type.
   - Move generation writes into a fixed `MoveList` array, so it never allocates.
-  - Legality is "generate pseudo-legal, make the move, is my king attacked, unmake".
+  - Sliders use magic bitboards; the magics are searched at init with a fixed seed.
+  - Legality is "generate pseudo-legal, then make/unmake only the moves that could expose
+    the king": king moves, en passant, pinned pieces, or any move while in check.
+  - `GenerateCaptures` yields only captures and promotions, for quiescence.
   - `SAN` renders standard algebraic notation (`Nbd7`, `exd6`, `O-O`, `e8=Q+`) for PGN.
 - **`internal/engine/ai`** does the search:
-  - negamax alpha-beta with iterative deepening and principal variation search
+  - negamax alpha-beta with iterative deepening, aspiration windows and principal variation search
+  - null-move pruning (off in king-and-pawn endings) and late-move reductions (never at the root)
   - quiescence search on captures
-  - a transposition table, MVV-LVA and killer-move ordering
+  - a transposition table storing mate scores relative to the node, MVV-LVA, killer and history ordering
 
-  Evaluation is material plus piece-square tables.
+  Evaluation is tapered between middlegame and endgame (PeSTO tables), plus pawn structure,
+  mobility, king safety and the bishop pair.
   - `Search` returns a move.
-  - `Analyze` also returns the score, mate distance, depth and principal variation.
+  - `Analyze` also returns the score, mate distance, depth and principal variation;
+    `AnalyzeMulti` returns the n best lines.
+  - `SearchLevel` plays at a difficulty `LevelOf(1..5)`: a depth cap, a think time, score noise
+    and a chance of a random move at the low levels. It plays from the embedded opening book
+    (`book.txt`) first. Not yet wired into the protocol.
+
+  `cmd/selfplay` plays this engine against the milestone-2 engine, vendored unchanged in
+  `cmd/selfplay/internal/oldengine`, and runs both on a tactics suite.
 
   A `Searcher` owns all its buffers. **Every search in the process goes through
   `ai.WithSlot`**, which allows one search per CPU and lends a pooled `Searcher`
@@ -243,7 +255,7 @@ A malformed message, or one over 64 KB, closes the connection.
 
 Each of these is marked with a `ponytail:` comment where it would go.
 
-- **Magic bitboards**, a captures-only generator for quiescence, and a richer evaluation.
+- **Tuned evaluation weights** (Texel tuning), a pawn hash table, and a larger opening book.
 - **Underpromotion** in the client: it always promotes to a queen. The server accepts any promotion.
 - **A real in-game HUD.** The window title is the HUD. Also missing: **per-piece scan meshes**.
 - **The global latency target** (< 50 ms). Only loopback is measured; see TESTING.md.

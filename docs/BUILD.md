@@ -223,6 +223,9 @@ Every button has a key:
 | **D**            | offer a draw, or accept the opponent's offer |
 | **H**            | hint: the AI's best move is shown in blue; the panel shows its evaluation and the next two candidate moves |
 | ←, →, Esc        | replay: previous move, next move, back to the history |
+| right-drag       | turn the camera around the board |
+| mouse wheel      | zoom in and out |
+| **C**            | reset the camera to the starting view |
 | **R**, **R**     | resign (press twice within 3 s)           |
 | **N**            | after a game: back to the menu            |
 

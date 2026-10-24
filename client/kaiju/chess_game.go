@@ -108,8 +108,11 @@ type Game struct {
 	account  string  // logged-in name, "" for a guest
 	rating   float64 // the account's rating
 	games    []GameInfo
-	replay   *Replay // the past game being stepped through, on the replay view
-	players  string  // "alice vs bob, 1-0" for the replay
+	replay   *Replay     // the past game being stepped through, on the replay view
+	players  string      // "alice vs bob, 1-0" for the replay
+	orbit    Orbit       // the camera; right-drag turns it, the wheel zooms
+	dragFrom matrix.Vec2 // cursor at the last frame of a right-drag
+	dragging bool
 
 	ui     ui.Manager
 	doc    *document.Document
@@ -153,7 +156,8 @@ func (g *Game) Launch(host *engine.Host) {
 	g.loadScan()
 	g.loadSounds()
 
-	host.Cameras.Primary.Camera.SetPositionAndLookAt(matrix.NewVec3(0, 9, 9), matrix.NewVec3(0, 0, 0.5))
+	g.orbit = NewOrbit()
+	g.aimCamera()
 	host.RunOnMainThread(func() { host.Window.SetTitle("Chess in Kaiju") })
 	g.ui.Init(host)
 
@@ -434,6 +438,7 @@ func (g *Game) input() {
 		}
 	}
 	mouse := &g.host.Window.Mouse
+	g.cameraInput(mouse)
 	// Act on release: a click shorter than a frame overwrites Press with
 	// Release before update sees it, but Release always lasts a frame.
 	// A click on the HUD (its handler ran in this frame's UI update) is not a board click.
@@ -456,10 +461,35 @@ func (g *Game) input() {
 	g.render()
 }
 
+// cameraInput turns the camera while the right button is dragged ("grab
+// the board") and zooms with the wheel.
+func (g *Game) cameraInput(mouse *hid.Mouse) {
+	p := mouse.Position()
+	if mouse.Held(hid.MouseButtonRight) {
+		if g.dragging {
+			g.orbit.Drag(g.dragFrom.X()-p.X(), g.dragFrom.Y()-p.Y())
+			g.aimCamera()
+		}
+		g.dragFrom, g.dragging = p, true
+	} else {
+		g.dragging = false
+	}
+	if mouse.Scrolled() {
+		g.orbit.Zoom(mouse.Scroll().Y())
+		g.aimCamera()
+	}
+}
+
+func (g *Game) aimCamera() {
+	x, y, z := g.orbit.Eye()
+	t := OrbitTarget
+	g.host.Cameras.Primary.Camera.SetPositionAndLookAt(matrix.NewVec3(x, y, z), matrix.NewVec3(t[0], t[1], t[2]))
+}
+
 // key maps a key press onto the HUD action it mirrors.
 func (g *Game) key(k int) {
-	switch g.screen() {
-	case ScreenLogin: // keys are typing; only Enter and Esc mean something
+	screen := g.screen()
+	if screen == ScreenLogin { // keys are typing; only Enter and Esc mean something
 		switch k {
 		case hid.KeyboardKeyReturn, hid.KeyboardKeyEnter:
 			g.action("do_login")
@@ -467,6 +497,13 @@ func (g *Game) key(k int) {
 			g.action("back")
 		}
 		return
+	}
+	if k == hid.KeyboardKeyC { // back to the starting view
+		g.orbit = NewOrbit()
+		g.aimCamera()
+		return
+	}
+	switch screen {
 	case ScreenReplay:
 		if a, ok := map[int]string{hid.KeyboardKeyLeft: "prev", hid.KeyboardKeyRight: "next", hid.KeyboardKeyEscape: "back"}[k]; ok {
 			g.action(a)

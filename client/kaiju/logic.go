@@ -441,3 +441,34 @@ func (m *Menu) Views() []Preset {
 	}
 	return out
 }
+
+// OrbitTarget is the point the camera orbits and looks at: the board, a
+// little toward the player.
+var OrbitTarget = [3]float32{0, 0, 0.5}
+
+// Orbit is the camera around OrbitTarget: right-drag turns it, the scroll
+// wheel zooms. Angles are in degrees; yaw 0 is the player's side (+Z).
+type Orbit struct{ Yaw, Pitch, Dist float64 }
+
+// NewOrbit is the starting view, the camera at (0, 9, 9).
+func NewOrbit() Orbit {
+	return Orbit{Pitch: math.Atan2(9, 8.5) * 180 / math.Pi, Dist: math.Hypot(9, 8.5)}
+}
+
+// Drag turns the camera by a mouse movement in pixels. The pitch stays
+// between 10° (just above the table) and 85° (short of overhead, where the
+// view would flip).
+func (o *Orbit) Drag(dx, dy float32) {
+	o.Yaw = math.Mod(o.Yaw+float64(dx)*0.3, 360)
+	o.Pitch = min(max(o.Pitch+float64(dy)*0.3, 10), 85)
+}
+
+// Zoom moves the camera in (s > 0) or out by 10% per scroll step, within 6-25 units.
+func (o *Orbit) Zoom(s float32) { o.Dist = min(max(o.Dist*math.Pow(0.9, float64(s)), 6), 25) }
+
+// Eye is the camera position.
+func (o Orbit) Eye() (x, y, z float32) {
+	yaw, pitch := o.Yaw*math.Pi/180, o.Pitch*math.Pi/180
+	flat := o.Dist * math.Cos(pitch)
+	return OrbitTarget[0] + float32(flat*math.Sin(yaw)), OrbitTarget[1] + float32(o.Dist*math.Sin(pitch)), OrbitTarget[2] + float32(flat*math.Cos(yaw))
+}

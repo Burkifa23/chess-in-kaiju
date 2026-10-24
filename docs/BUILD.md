@@ -129,7 +129,9 @@ So our client in `client/kaiju/` is not built in place.
 
 It then assembles `bin/client/`:
 - `chess-kaiju.exe`
-- `game_content/`, holding Kaiju's stock shaders and materials plus our board scan, saved as `board_scan.glb`
+- `game_content/`, holding Kaiju's stock shaders, materials and fonts, our board scan saved as `board_scan.glb`,
+  and the sound effects (`move.wav`, `capture.wav`, ...). The sounds are synthesized by
+  `go run ./client/kaiju game_content` (`client/kaiju/sound.go`), so no audio files live in the repo.
 
 The `kaiju` build tag is what makes this work. `client/kaiju/chess_game.go`
 only compiles with that tag. Without it, a tiny `stub.go` supplies `main()`,
@@ -188,23 +190,32 @@ cd bin/client
 
 Run it from `bin/client`, because Kaiju looks for `game_content/` relative to the current folder.
 
+The main menu offers **Play AI**, **Find opponent** and the time controls
+1+0, 3+2, 5+3, 10+0 and 5+0d3 (5 minutes with a 3-second delay). In a game, the panel
+on the left shows both clocks, whose move it is, the last move, messages and the game
+buttons; when the game ends a panel shows the result and why, with **New game**.
+Every button has a key:
+
 | key / mouse      | action                                    |
 |------------------|-------------------------------------------|
-| **A**            | play against the AI (you are white)       |
-| **P**            | join the queue for a human opponent       |
-| click, click     | select one of your pieces, then a green target square |
+| **1**-**5**      | menu: pick a time control                 |
+| **A**            | menu: play against the AI (you are white) |
+| **P**            | menu: join the queue for a human opponent |
+| click, click     | select one of your pieces, then a green target square; a pawn reaching the last rank asks **Q**ueen, **R**ook, **B**ishop or k**N**ight |
 | **D**            | offer a draw, or accept the opponent's offer |
-| **H**            | hint: the AI's best move is shown in blue, and its evaluation in the title |
+| **H**            | hint: the AI's best move is shown in blue, and its evaluation in the panel |
 | **R**, **R**     | resign (press twice within 3 s)           |
+| **N**            | after a game: back to the menu            |
 
-The window title is the HUD: clocks, whose move it is, and messages.
+Moves slide into place, captured pieces fade out, and there are sounds for a move,
+a capture, check, the end of the game and your clock passing 10 seconds.
 
 Environment variables:
 
 | variable           | default          | meaning                    |
 |--------------------|------------------|----------------------------|
 | `KAIJU_CHESS_ADDR` | `127.0.0.1:7777` | server to connect to       |
-| `KAIJU_CHESS_TC`   | `5+3`            | time control for new games, e.g. `5+3` or `5+0d3` (delay) |
+| `KAIJU_CHESS_TC`   | `5+3`            | time control selected in the menu; one that is not a preset, e.g. `7+5`, is added to the list |
 
 To play two humans on one machine:
 1. Open two terminals in `bin/client` and run `./chess-kaiju.exe` in each.
@@ -229,11 +240,18 @@ the play board**, and plays on a generated 8×8 board with simple pieces.
 Its placement is set by the `scan*` constants at the top of `client/kaiju/chess_game.go`.
 If it appears in the wrong place or at the wrong size, tune those.
 
+The pieces on the play board are the modelled set in `source/chess_pieces.glb`
+(CC BY 4.0, credited in [CREDITS.md](../CREDITS.md)). The build copies it into `game_content/`; the
+client tints each body white or black and scales the set to fit a square. If the file is
+missing the client falls back to generated pieces (`client/kaiju/pieces.go`): profiles
+turned on a lathe, and an extruded silhouette for the knight's head and the king's cross.
+Their shapes are the `pieceProfiles` table there.
+
 The scan has no vertex normals, and Kaiju's own glTF loader requires them. So the client
 reads it with its own small loader (`client/kaiju/glb.go`), which computes them.
 
 If someone later splits the scan into per-piece meshes in Blender, swap them in
-for the `pieceShapes` table in the same file.
+for `PieceMesh` in `pieces.go`.
 
 ### Troubleshooting
 
@@ -246,8 +264,9 @@ for the `pieceShapes` table in the same file.
 | `libstdc++-6.dll was not found` when starting the exe | mingw64 `bin` not on PATH (the exe needs its runtime DLLs) |
 | `XINPUT1_3.dll was not found` | install the DirectX End-User Runtime (link above) |
 | `basic material missing` panic | you ran the exe from the wrong folder; `cd bin/client` first |
-| title says `connection lost, reconnecting...` | server not running, or `KAIJU_CHESS_ADDR` is wrong |
+| the panel says `connection lost, reconnecting...` | server not running, or `KAIJU_CHESS_ADDR` is wrong |
 | clicks select the wrong square (mirrored top-to-bottom) | the client passes `Mouse.Position()` to `TryPlaneHit` as Kaiju's editor does (see `input()` in `chess_game.go`); if your platform differs, flip Y there: `pos := mouse.Position(); pos.SetY(float32(g.host.Window.Height()) - pos.Y())` and pass `pos` |
 | `go: go.mod requires go >= 1.26` while building the server | you are inside `third_party/kaiju`; build the server from the repo root |
 | the client rejoins an old game you don't want | delete `bin/client/session.token` |
+| no sound, or `sound not loaded` in the client log | no audio output device, or `game_content/*.wav` missing: re-run the build script |
 | `board scan not loaded` in the client log | `game_content/board_scan.glb` is missing or not a GLB; re-run the build script |

@@ -112,3 +112,62 @@ func TestLoadScanNegativeIndicesDoNotPanic(t *testing.T) {
 		t.Fatal(err) // no material is fine; it must just not panic
 	}
 }
+
+// nodeGLB is glb with the triangle placed by a two-level node tree:
+// root (matrix m1) -> child "Tri" (matrix m2, the mesh). Matrices are column-major.
+func nodeGLB(m1, m2 []float64) []byte {
+	return glbWith(func(doc map[string]any) {
+		doc["scene"] = 0
+		doc["scenes"] = []any{map[string]any{"nodes": []any{0}}}
+		doc["nodes"] = []any{
+			map[string]any{"name": "Root", "children": []any{1}, "matrix": m1},
+			map[string]any{"name": "Tri", "mesh": 0, "matrix": m2},
+		}
+	})
+}
+
+func TestLoadNodeMeshesAppliesWorldTransform(t *testing.T) {
+	scale2 := []float64{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1}
+	moveX := []float64{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1}
+	ms, err := LoadNodeMeshes(nodeGLB(scale2, moveX))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, ok := ms["Tri"]
+	if !ok || len(ms) != 1 {
+		t.Fatalf("meshes %v", ms)
+	}
+	// world = root * child: move 5 along x, then scale by 2.
+	if m.Pos[0] != [3]float32{10, 0, 0} || m.Pos[1] != [3]float32{12, 0, 0} || m.Pos[2] != [3]float32{10, 2, 0} {
+		t.Fatalf("positions %v", m.Pos)
+	}
+	if m.Normal[0] != [3]float32{0, 0, 1} {
+		t.Fatalf("normal %v", m.Normal[0])
+	}
+	// A mirror (x -> -x) turns the triangle over: winding must flip so it still faces its normal.
+	mirror := []float64{-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}
+	ms, _ = LoadNodeMeshes(nodeGLB(mirror, moveX))
+	m = ms["Tri"]
+	a, b, c := m.Pos[m.Index[0]], m.Pos[m.Index[1]], m.Pos[m.Index[2]]
+	if face := cross(sub(b, a), sub(c, a)); dot(face, m.Normal[0]) <= 0 {
+		t.Fatalf("mirrored triangle faces away from its normal: face %v normal %v", face, m.Normal[0])
+	}
+}
+
+func TestLoadNodeMeshesRealPieces(t *testing.T) {
+	data, err := os.ReadFile("../../source/chess_pieces.glb")
+	if err != nil {
+		t.Skip("pieces not present:", err)
+	}
+	ms, err := LoadNodeMeshes(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"Pawn", "Knight", "Bishop", "Rook", "Queen", "King"} {
+		for _, part := range []string{"_Plastic_0", "_Velvet_0"} {
+			if len(ms[p+part].Index) == 0 {
+				t.Errorf("%s%s missing", p, part)
+			}
+		}
+	}
+}

@@ -260,16 +260,18 @@ type engineFn func(fen string, movetime time.Duration) string
 
 func newEngine(fen string, movetime time.Duration) string {
 	p, _ := engine.ParseFEN(fen)
+	s := ai.NewSearcher() // before the clock starts: zeroing the TT is not thinking
 	ctx, cancel := context.WithTimeout(context.Background(), movetime)
 	defer cancel()
-	return ai.NewSearcher().Search(ctx, p, 64, nil).String()
+	return s.Search(ctx, p, 64, nil).String()
 }
 
 func oldEngine(fen string, movetime time.Duration) string {
 	p, _ := oldengine.ParseFEN(fen)
+	s := oldai.NewSearcher()
 	ctx, cancel := context.WithTimeout(context.Background(), movetime)
 	defer cancel()
-	return oldai.NewSearcher().Search(ctx, p, 64, nil).String()
+	return s.Search(ctx, p, 64, nil).String()
 }
 
 func solveCount(ts []tactic, e engineFn, movetime time.Duration, par int) int {

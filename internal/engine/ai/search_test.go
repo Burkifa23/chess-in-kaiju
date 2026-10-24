@@ -177,3 +177,15 @@ func TestNullMoveSkippedWithoutPieces(t *testing.T) {
 		t.Error("null move refused with a knight on the board")
 	}
 }
+
+// Searchers are pooled: a finished game must not get a move left over from
+// another game's search.
+func TestNoMoveWhenGameOver(t *testing.T) {
+	s := NewSearcher()
+	s.Search(context.Background(), mustFEN(t, "4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1"), 3, nil)
+	for _, fen := range []string{"7k/6Q1/6K1/8/8/8/8/8 b - - 0 1", "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"} {
+		if m := s.Search(context.Background(), mustFEN(t, fen), 3, nil); m != 0 {
+			t.Errorf("%s: got %s, want no move", fen, m)
+		}
+	}
+}

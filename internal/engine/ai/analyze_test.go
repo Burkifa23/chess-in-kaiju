@@ -95,3 +95,14 @@ func TestAnalyzeMultiCapsAtLegalMoves(t *testing.T) {
 		t.Fatalf("%d lines for a position with 1 legal move", len(lines))
 	}
 }
+
+// Searches with root moves excluded must not leave their partial verdict in
+// the TT as the root's entry.
+func TestAnalyzeMultiKeepsRootEntryHonest(t *testing.T) {
+	s := NewSearcher()
+	p := mustFEN(t, "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1")
+	lines := s.AnalyzeMulti(context.Background(), p, 4, 3, nil)
+	if e := s.tt[p.Hash()%ttSize]; e.key == p.Hash() && e.move != lines[0].Best {
+		t.Fatalf("root TT move %s, best line %s", e.move, lines[0].Best)
+	}
+}

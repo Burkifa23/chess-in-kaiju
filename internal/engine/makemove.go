@@ -131,7 +131,7 @@ func (p *Position) MakeNullMove() Undo {
 		p.hash ^= zobEP[p.ep&7]
 		p.ep = NoSquare
 	}
-	p.halfmove++
+	p.halfmove = 0 // repetitions cannot span a pass
 	p.side ^= 1
 	p.hash ^= zobSide
 	return u

@@ -68,7 +68,8 @@ every behaviour below had a failing test before it had code.
   - mate scores survive TT hits at a different ply. A warm TT from one ply deeper would otherwise report mate in 1 for a mate in 2;
   - null move plus LMR reach depth 8 on kiwipete in under 1.8M nodes. That is 1.18M measured;
     disabling either one gives 3.7M or 2.6M;
-  - null move is refused in king-and-pawn endings.
+  - null move is refused in king-and-pawn endings;
+  - a pooled Searcher returns no move for a mated or stalemated position, never one left over from an earlier search.
 - **Opening book**: every embedded line is legal, picks are weighted, and positions outside the book get no move.
 - **Levels**: stronger levels never think less or blunder more. Level 5 always takes a hanging queen.
   Level 1 misses it sometimes but not always (30-57 of 60). Noise varies the move, and levels play from the book.
@@ -80,12 +81,14 @@ every behaviour below had a failing test before it had code.
 
 - `go run ./cmd/selfplay -games 60 -movetime 100ms` plays the current engine against it.
   It uses 30 book openings, each played once per colour. The command exits non-zero unless
-  the new engine scores over 60%. Result: **+58 =1 -1, 97.5%** (about +640 Elo).
+  the new engine scores over 60%. Two runs of 60: **+58 =1 -1 (97.5%)** and **+56 =1 -3 (94.2%)**, so +114 =2 -4 over 120 games (95.8%).
 - The same command runs a 59-position Win At Chess subset (`tactics.epd`, transcribed and legality-checked)
-  at 10 ms per position. **New 50/59, old 44/59.** At 50 ms both near the suite's ceiling (53 vs 52).
+  at 10 ms per position. **New 50/59, old 43-44/59.** At 50 ms both near the suite's ceiling (53 vs 52).
+  Under `-race` the test only requires no regression: both engines slow ~10x and the gap narrows (29-31 vs 25).
 - `go test ./cmd/selfplay/` checks the suite and openings parse, adjudication (mate, threefold),
   that the new engine solves more tactics than the old, and that it wins a 10-game match.
-- Perft speed (`BenchmarkPerft4Kiwipete`): 122 ms before magics and the pin-aware legality filter, 32 ms after (3.8x).
+- Perft speed (`BenchmarkPerft4Kiwipete`): before magics and the pin-aware legality filter 122 ms, after 32 ms (3.8x).
+  Re-measured interleaved on a loaded machine: 152 ms vs 42 ms (3.6x).
 
 ### Rooms: `internal/match`
 

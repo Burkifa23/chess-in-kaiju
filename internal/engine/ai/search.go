@@ -176,7 +176,7 @@ func (s *Searcher) pv(p *engine.Position, best engine.Move, depth int) []engine.
 }
 
 func (s *Searcher) begin(ctx context.Context, history []uint64) {
-	s.ctx, s.stop, s.nodes, s.nExcl = ctx, false, 0, 0
+	s.ctx, s.stop, s.nodes, s.nExcl, s.rootBest = ctx, false, 0, 0, 0
 	if len(history) > maxHist {
 		history = history[len(history)-maxHist:]
 	}
@@ -412,6 +412,9 @@ func (s *Searcher) negamax(p *engine.Position, depth, ply, alpha, beta int, null
 		}
 	}
 
+	if ply == 0 && s.nExcl > 0 {
+		return bestScore // a verdict on only some root moves is not the root's
+	}
 	flag := ttExact
 	if bestScore <= origAlpha {
 		flag = ttUpper

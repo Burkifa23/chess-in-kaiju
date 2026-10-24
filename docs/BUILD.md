@@ -237,7 +237,10 @@ the play board**, and plays on a generated 8×8 board with simple pieces.
 Its placement is set by the `scan*` constants at the top of `client/kaiju/chess_game.go`.
 If it appears in the wrong place or at the wrong size, tune those.
 
-The pieces on the play board are generated (`client/kaiju/pieces.go`): profiles
+The pieces on the play board are the modelled set in `source/chess_pieces.glb`
+(CC BY 4.0, credited in [CREDITS.md](../CREDITS.md)). The build copies it into `game_content/`; the
+client tints each body white or black and scales the set to fit a square. If the file is
+missing the client falls back to generated pieces (`client/kaiju/pieces.go`): profiles
 turned on a lathe, and an extruded silhouette for the knight's head and the king's cross.
 Their shapes are the `pieceProfiles` table there.
 

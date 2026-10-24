@@ -75,6 +75,7 @@ New-Item -ItemType Directory -Force $content | Out-Null
         ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $content $_.Name) }
 }
 Copy-Item -Force (Join-Path $root "source/Polycam auto shoot .glb") (Join-Path $content "board_scan.glb")
+Copy-Item -Force (Join-Path $root "source/chess_pieces.glb") (Join-Path $content "chess_pieces.glb")  # CC BY 4.0, see CREDITS.md
 # Sound effects are synthesized (client/kaiju/sound.go), not checked in.
 Push-Location $root
 try {

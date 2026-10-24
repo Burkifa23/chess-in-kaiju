@@ -37,6 +37,7 @@ const (
 	scanX     = 0.0
 	scanZ     = -11.0 // behind the play board, not under it (its pieces are baked in)
 	scanRotY  = -90.0 // degrees: turns the scan's white side toward the camera
+	piecesFile = "chess_pieces.glb" // modelled pieces; without it the procedural ones are used
 )
 
 const (
@@ -54,11 +55,15 @@ var (
 	hintColor   = matrix.NewColor(0.35, 0.55, 0.90, 1)
 	whitePiece  = matrix.NewColor(0.95, 0.92, 0.85, 1)
 	blackPiece  = matrix.NewColor(0.13, 0.11, 0.10, 1)
+	feltColor   = matrix.NewColor(0.10, 0.28, 0.16, 1)
 )
 
+// visual is one piece on the board: its body, and the felt base parented to
+// it when the modelled set is loaded (nil for the procedural pieces).
 type visual struct {
-	e  *engine.Entity
-	sd *shader_data_registry.ShaderDataStandard
+	e    *engine.Entity
+	sd   *shader_data_registry.ShaderDataStandard
+	base *shader_data_registry.ShaderDataStandard
 }
 
 // anim slides the piece that just moved to its square and fades the piece it took.
@@ -78,7 +83,8 @@ type Game struct {
 	matFade  *rendering.Material // transparent, for captured pieces fading out
 	tex      *rendering.Texture
 	cube     *rendering.Mesh
-	meshes   map[byte]*rendering.Mesh
+	bodies   map[byte]*rendering.Mesh
+	bases    map[byte]*rendering.Mesh // felt bases of the modelled set; empty with procedural pieces
 	squares  [64]*shader_data_registry.ShaderDataStandard
 	pool     map[byte][]*visual
 	ghosts   map[byte]*visual
@@ -114,7 +120,7 @@ func (Game) ContentDatabase() (assets.Database, error) {
 
 func (g *Game) Launch(host *engine.Host) {
 	g.host = host
-	g.pool, g.ghosts, g.meshes = map[byte][]*visual{}, map[byte]*visual{}, map[byte]*rendering.Mesh{}
+	g.pool, g.ghosts = map[byte][]*visual{}, map[byte]*visual{}
 	g.menu = NewMenu(envOr("KAIJU_CHESS_TC", "5+3"))
 
 	var err error
@@ -128,12 +134,7 @@ func (g *Game) Launch(host *engine.Host) {
 		panic("square texture missing: run scripts/build-client.ps1 so game_content is populated")
 	}
 	g.cube = rendering.NewMeshCube(host.MeshCache())
-	for _, p := range []byte("pnbrqk") {
-		m := PieceMesh(p)
-		mesh := host.MeshCache().Mesh("chess_piece_"+string(p), toVerts(m.Pos, m.Normal, nil), m.Index)
-		host.MeshCache().AddMesh(mesh)
-		g.meshes[p] = mesh
-	}
+	g.loadPieces()
 
 	for sq := range 64 {
 		e := g.newEntity(g.mat, g.cube, g.tex, &g.squares[sq])
@@ -233,6 +234,33 @@ func (g *Game) loadScan() {
 	e.Transform.SetPosition(matrix.NewVec3(scanX, 0, scanZ))
 	e.Transform.SetRotation(matrix.NewVec3(0, scanRotY, 0))
 	e.Transform.SetScale(matrix.NewVec3(scanScale, scanScale, scanScale))
+}
+
+// loadPieces uploads the modelled set from chess_pieces.glb, or the
+// procedural pieces (pieces.go) when the file is missing or unreadable.
+func (g *Game) loadPieces() {
+	g.bodies, g.bases = map[byte]*rendering.Mesh{}, map[byte]*rendering.Mesh{}
+	upload := func(key string, m Mesh) *rendering.Mesh {
+		mesh := g.host.MeshCache().Mesh(key, toVerts(m.Pos, m.Normal, nil), m.Index)
+		g.host.MeshCache().AddMesh(mesh)
+		return mesh
+	}
+	data, err := os.ReadFile(filepath.Join(gameContentPath, piecesFile))
+	var set map[byte]PieceParts
+	if err == nil {
+		set, err = GLBPieces(data)
+	}
+	if err != nil {
+		slog.Warn("modelled pieces not loaded, using procedural ones", "file", piecesFile, "err", err)
+	}
+	for _, p := range []byte("pnbrqk") {
+		if pp, ok := set[p]; ok {
+			g.bodies[p] = upload("chess_piece_"+string(p), pp.Body)
+			g.bases[p] = upload("chess_piece_base_"+string(p), pp.Base)
+		} else {
+			g.bodies[p] = upload("chess_piece_"+string(p), PieceMesh(p))
+		}
+	}
 }
 
 // loadSounds loads the synthesized WAVs. ponytail: Kaiju hands out an Audio
@@ -584,9 +612,13 @@ func (g *Game) animate() {
 		v.e.Transform.SetPosition(matrix.NewVec3(a.fromX+(x-a.fromX)*e, 0, a.fromZ+(z-a.fromZ)*e))
 	}
 	if a.ghost != nil {
-		c := a.ghostColor
+		c, f := a.ghostColor, feltColor
 		c.SetA(max(1-t, 0))
+		f.SetA(max(1-t, 0))
 		a.ghost.sd.Color = c
+		if a.ghost.base != nil {
+			a.ghost.base.Color = f
+		}
 	}
 	if t >= 1 {
 		g.endAnim()
@@ -598,6 +630,9 @@ func (g *Game) endAnim() {
 	if a := g.anim; a != nil && a.ghost != nil {
 		a.ghost.e.Transform.SetScale(matrix.Vec3Zero())
 		a.ghost.sd.Color = a.ghostColor
+		if a.ghost.base != nil {
+			a.ghost.base.Color = feltColor
+		}
 	}
 	g.anim = nil
 }
@@ -684,8 +719,12 @@ func (g *Game) newVisual(mat *rendering.Material, ch byte) *visual {
 		col = blackPiece
 	}
 	v := &visual{}
-	v.e = g.newEntity(mat, g.meshes[lower], g.tex, &v.sd)
+	v.e = g.newEntity(mat, g.bodies[lower], g.tex, &v.sd)
 	v.sd.Color = col
+	if base := g.bases[lower]; base != nil {
+		g.newEntity(mat, base, g.tex, &v.base).SetParent(v.e) // moves, hides and scales with the body
+		v.base.Color = feltColor
+	}
 	if lower == 'n' && ch != lower {
 		v.e.Transform.SetRotation(matrix.NewVec3(0, 180, 0)) // white knights face right, black left
 	}

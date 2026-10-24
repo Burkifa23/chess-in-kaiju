@@ -5,7 +5,10 @@ package main
 // knight's head and the king's cross are extruded silhouettes. Triangles are
 // counter-clockwise seen from outside, matching Kaiju's front face.
 
-import "math"
+import (
+	"fmt"
+	"math"
+)
 
 // Mesh is an indexed triangle mesh with per-vertex normals.
 type Mesh struct {
@@ -213,4 +216,69 @@ func PieceMesh(p byte) Mesh {
 		m.add(Extrude(kingCross, 0.08))
 	}
 	return m
+}
+
+// PieceParts is a piece from the chess_pieces.glb set: the body, tinted per
+// side, and the felt base under it.
+type PieceParts struct{ Body, Base Mesh }
+
+// GLBPieces takes the six pieces out of chess_pieces.glb (nodes named like
+// "Pawn_Plastic_0" and "Pawn_Velvet_0"), stands each on y=0 centred on the
+// origin, and scales the set as one so its widest piece spans pieceWidth.
+func GLBPieces(data []byte) (map[byte]PieceParts, error) {
+	ms, err := LoadNodeMeshes(data)
+	if err != nil {
+		return nil, err
+	}
+	out := map[byte]PieceParts{}
+	var widest float32
+	type box struct{ lo, hi [3]float32 }
+	boxes := map[byte]box{}
+	for p, name := range map[byte]string{'p': "Pawn", 'n': "Knight", 'b': "Bishop", 'r': "Rook", 'q': "Queen", 'k': "King"} {
+		pp := PieceParts{Body: ms[name+"_Plastic_0"], Base: ms[name+"_Velvet_0"]}
+		if len(pp.Body.Index) == 0 || len(pp.Base.Index) == 0 {
+			return nil, fmt.Errorf("pieces: %s body or base missing", name)
+		}
+		b := box{[3]float32{math.MaxFloat32, math.MaxFloat32, math.MaxFloat32}, [3]float32{-math.MaxFloat32, -math.MaxFloat32, -math.MaxFloat32}}
+		for _, m := range []Mesh{pp.Body, pp.Base} {
+			for _, v := range m.Pos {
+				for d := range 3 {
+					b.lo[d], b.hi[d] = min(b.lo[d], v[d]), max(b.hi[d], v[d])
+				}
+			}
+		}
+		widest = max(widest, b.hi[0]-b.lo[0], b.hi[2]-b.lo[2])
+		out[p], boxes[p] = pp, b
+	}
+	s := pieceWidth / widest
+	for p, pp := range out {
+		b := boxes[p]
+		origin := [3]float32{(b.lo[0] + b.hi[0]) / 2, b.lo[1], (b.lo[2] + b.hi[2]) / 2}
+		for _, m := range []Mesh{pp.Body, pp.Base} {
+			for i, v := range m.Pos { // the slices are shared with out[p], so this edits in place
+				m.Pos[i] = [3]float32{(v[0] - origin[0]) * s, (v[1] - origin[1]) * s, (v[2] - origin[2]) * s}
+			}
+			if signedVolume(m) < 0 { // wound inside out for a double-sided material: Kaiju culls back faces
+				for t := 0; t+2 < len(m.Index); t += 3 {
+					m.Index[t+1], m.Index[t+2] = m.Index[t+2], m.Index[t+1]
+				}
+				for i, n := range m.Normal {
+					m.Normal[i] = [3]float32{-n[0], -n[1], -n[2]}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// pieceWidth is the widest piece's footprint, in squares.
+const pieceWidth = 0.8
+
+// signedVolume is positive for a closed mesh whose triangles face outward.
+func signedVolume(m Mesh) (v float64) {
+	for i := 0; i+2 < len(m.Index); i += 3 {
+		a, b, c := m.Pos[m.Index[i]], m.Pos[m.Index[i+1]], m.Pos[m.Index[i+2]]
+		v += float64(a[0]*(b[1]*c[2]-b[2]*c[1])+a[1]*(b[2]*c[0]-b[0]*c[2])+a[2]*(b[0]*c[1]-b[1]*c[0])) / 6
+	}
+	return v
 }

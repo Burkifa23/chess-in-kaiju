@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"os"
 	"testing"
 )
 
@@ -111,13 +112,7 @@ func TestPieceMeshes(t *testing.T) {
 	}
 }
 
-func volume(m Mesh) (v float64) {
-	for i := 0; i < len(m.Index); i += 3 {
-		a, b, c := m.Pos[m.Index[i]], m.Pos[m.Index[i+1]], m.Pos[m.Index[i+2]]
-		v += float64(dot(a, cross(b, c))) / 6
-	}
-	return v
-}
+func volume(m Mesh) float64 { return signedVolume(m) }
 
 func TestLatheSmoothsGentleBendsOnly(t *testing.T) {
 	// A ball (gentle bends) on a cylinder (a 90° crease at the rim).
@@ -133,5 +128,50 @@ func TestLatheSmoothsGentleBendsOnly(t *testing.T) {
 	// At the bottom rim the floor faces down and the wall faces out.
 	if a, b := m.Normal[17], m.Normal[ring]; a == b {
 		t.Fatal("90° crease was smoothed")
+	}
+}
+
+func TestGLBPieces(t *testing.T) {
+	data, err := os.ReadFile("../../source/chess_pieces.glb")
+	if err != nil {
+		t.Skip("pieces not present:", err)
+	}
+	ps, err := GLBPieces(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	height := map[byte]float32{}
+	for _, p := range []byte("pnbrqk") {
+		lo, hi := [3]float32{1e9, 1e9, 1e9}, [3]float32{-1e9, -1e9, -1e9}
+		for _, m := range []Mesh{ps[p].Body, ps[p].Base} {
+			if len(m.Index) == 0 {
+				t.Fatalf("%c: empty part", p)
+			}
+			// The file's bodies are wound inside out (made for a double-sided
+			// material); Kaiju culls back faces, so they must face outward here.
+			if v := volume(m); v <= 0 {
+				t.Errorf("%c: part faces inward (volume %v)", p, v)
+			}
+			a, b, c := m.Pos[m.Index[0]], m.Pos[m.Index[1]], m.Pos[m.Index[2]]
+			if dot(cross(sub(b, a), sub(c, a)), m.Normal[m.Index[0]]) <= 0 {
+				t.Errorf("%c: normals disagree with winding", p)
+			}
+			for _, v := range m.Pos {
+				for d := range 3 {
+					lo[d], hi[d] = min(lo[d], v[d]), max(hi[d], v[d])
+				}
+			}
+		}
+		// Standing on y=0, centred on the square, narrower than it, upright.
+		if math.Abs(float64(lo[1])) > 1e-3 || math.Abs(float64(lo[0]+hi[0])) > 0.02 || math.Abs(float64(lo[2]+hi[2])) > 0.02 {
+			t.Errorf("%c: not centred on its base: %v..%v", p, lo, hi)
+		}
+		if hi[0]-lo[0] > 0.85 || hi[2]-lo[2] > 0.85 || hi[1] < hi[0]-lo[0] {
+			t.Errorf("%c: does not fit a square upright: %v..%v", p, lo, hi)
+		}
+		height[p] = hi[1]
+	}
+	if !(height['p'] < height['r'] && height['r'] < height['q'] && height['b'] < height['q'] && height['q'] < height['k']) {
+		t.Errorf("heights %v", height)
 	}
 }

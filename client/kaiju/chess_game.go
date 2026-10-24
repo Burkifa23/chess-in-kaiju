@@ -32,11 +32,11 @@ import (
 // Calibration knobs for the Polycam scan backdrop. The scan is ~0.4 m across
 // with its origin at the board centre; tune these by eye if it looks off.
 const (
-	scanFile  = "board_scan.glb"
-	scanScale = 20.0 // 0.4 m * 20 = 8 world units, the size of the play board
-	scanX     = 0.0
-	scanZ     = -11.0 // behind the play board, not under it (its pieces are baked in)
-	scanRotY  = -90.0 // degrees: turns the scan's white side toward the camera
+	scanFile   = "board_scan.glb"
+	scanScale  = 20.0 // 0.4 m * 20 = 8 world units, the size of the play board
+	scanX      = 0.0
+	scanZ      = -11.0              // behind the play board, not under it (its pieces are baked in)
+	scanRotY   = -90.0              // degrees: turns the scan's white side toward the camera
 	piecesFile = "chess_pieces.glb" // modelled pieces; without it the procedural ones are used
 )
 

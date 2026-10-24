@@ -5,7 +5,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -73,6 +75,7 @@ type Selector struct {
 	legal   []string
 	sel     int // selected square + 1, so the zero value means "none"
 	targets []int
+	promo   string // "e7e8" while the promotion picker is open
 }
 
 func squareOf(s string) int { return int(s[1]-'1')*8 + int(s[0]-'a') }
@@ -83,7 +86,21 @@ func (s *Selector) SetLegal(moves []string) {
 	s.clear()
 }
 
-func (s *Selector) clear() { s.sel, s.targets = 0, s.targets[:0] }
+func (s *Selector) clear() { s.sel, s.targets, s.promo = 0, s.targets[:0], "" }
+
+// Promoting reports whether a click chose a square with several promotion
+// moves, so the caller must ask Promote for the piece.
+func (s *Selector) Promoting() bool { return s.promo != "" }
+
+// Promote finishes a pending promotion with piece (q, r, b or n).
+func (s *Selector) Promote(piece byte) (string, bool) {
+	mv := s.promo + string(piece)
+	if s.promo == "" || !slices.Contains(s.legal, mv) {
+		return "", false
+	}
+	s.clear()
+	return mv, true
+}
 
 // Selected is the selected square, or -1.
 func (s *Selector) Selected() int { return s.sel - 1 }
@@ -91,14 +108,22 @@ func (s *Selector) Selected() int { return s.sel - 1 }
 func (s *Selector) Targets() []int { return s.targets }
 
 // Click handles a click on sq and returns a move once one is complete.
-// ponytail: promotions always pick a queen; add a picker when anyone asks for underpromotion.
+// A target with several promotion moves opens the picker instead (Promoting).
 func (s *Selector) Click(sq int) (string, bool) {
-	if from := s.Selected(); from >= 0 {
+	if from := s.Selected(); from >= 0 && s.promo == "" {
+		var found []string
 		for _, m := range s.legal {
-			if squareOf(m[:2]) == from && squareOf(m[2:4]) == sq && (len(m) == 4 || m[4] == 'q') {
-				s.clear()
-				return m, true
+			if squareOf(m[:2]) == from && squareOf(m[2:4]) == sq {
+				found = append(found, m)
 			}
+		}
+		switch {
+		case len(found) == 1:
+			s.clear()
+			return found[0], true
+		case len(found) > 1:
+			s.promo = found[0][:4]
+			return "", false
 		}
 	}
 	s.clear()
@@ -119,4 +144,205 @@ func Backoff(n int) time.Duration {
 		n = 4
 	}
 	return 500 * time.Millisecond << n
+}
+
+// Menu is the main menu's state: the time-control presets and the chosen one.
+type Menu struct {
+	Presets []string
+	Sel     int
+}
+
+// NewMenu starts on tc, adding it to the presets if it is not one of them.
+func NewMenu(tc string) Menu {
+	m := Menu{Presets: []string{"1+0", "3+2", "5+3", "10+0", "5+0d3"}}
+	if m.Sel = slices.Index(m.Presets, tc); m.Sel < 0 {
+		m.Presets, m.Sel = append(m.Presets, tc), len(m.Presets)
+	}
+	return m
+}
+
+func (m *Menu) Select(i int) {
+	if i >= 0 && i < len(m.Presets) {
+		m.Sel = i
+	}
+}
+
+func (m *Menu) TC() string { return m.Presets[m.Sel] }
+
+// Screen is what the HUD shows over the board.
+type Screen int
+
+const (
+	ScreenMenu    Screen = iota // choose mode and time control
+	ScreenWaiting               // queued, no game yet
+	ScreenGame                  // clocks and game buttons
+	ScreenOver                  // result panel, until "New game"
+)
+
+// ScreenFor picks the screen. over is set when a game ends and cleared by "New game".
+func ScreenFor(color, queued string, over bool) Screen {
+	switch {
+	case over:
+		return ScreenOver
+	case color != "":
+		return ScreenGame
+	case queued != "":
+		return ScreenWaiting
+	}
+	return ScreenMenu
+}
+
+// Clocks are the clocks of s, elapsed after it arrived: the side to move's
+// clock runs, except during the per-move delay.
+func Clocks(s Msg, elapsed time.Duration) (w, b int64) {
+	w, b = s.WhiteMs, s.BlackMs
+	if s.Status != "playing" {
+		return w, b
+	}
+	el := max(elapsed.Milliseconds()-s.DelayMs, 0)
+	if s.Turn == 0 {
+		return max(w-el, 0), b
+	}
+	return w, max(b-el, 0)
+}
+
+func ClockText(ms int64) string { return fmt.Sprintf("%d:%02d", ms/60000, ms/1000%60) }
+
+// LowTime reports the clock crossing 10 s, so the warning sounds once.
+func LowTime(prev, cur int64) bool { return prev >= 10000 && cur < 10000 }
+
+// GameOverText is the result panel's headline and reason.
+func GameOverText(status, result string) (head, reason string) {
+	head = map[string]string{"1-0": "White wins", "0-1": "Black wins"}[result]
+	if head == "" {
+		head = "Draw"
+	}
+	reason = map[string]string{
+		"timeout": "on time", "resign": "by resignation", "agreed": "by agreement",
+		"threefold": "threefold repetition", "fifty": "fifty-move rule",
+		"insufficient": "insufficient material", "aborted": "aborted",
+	}[status]
+	if reason == "" {
+		reason = status // checkmate, stalemate
+	}
+	return head, reason
+}
+
+// InCheck reports whether the king of the given colour is attacked on b.
+func InCheck(b [64]byte, white bool) bool {
+	king, side := byte('k'), byte(0x20) // attackers are white (upper case) when our king is black
+	if white {
+		king, side = 'K', 0
+	}
+	ks := slices.Index(b[:], king)
+	if ks < 0 {
+		return false
+	}
+	kf, kr := ks&7, ks>>3
+	at := func(f, r int) byte {
+		if f < 0 || f > 7 || r < 0 || r > 7 {
+			return 1 // off the board: blocks, attacks nothing
+		}
+		return b[r*8+f]
+	}
+	enemy := func(ch byte, kinds string) bool {
+		return ch > 1 && (ch&0x20) != side && strings.IndexByte(kinds, ch|0x20) >= 0
+	}
+	pawnDir := 1 // a black pawn attacks downward, so it sits above a white king
+	if !white {
+		pawnDir = -1
+	}
+	for _, d := range [][2]int{{-1, pawnDir}, {1, pawnDir}} {
+		if enemy(at(kf+d[0], kr+d[1]), "p") {
+			return true
+		}
+	}
+	for _, d := range [][2]int{{1, 2}, {2, 1}, {2, -1}, {1, -2}, {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2}} {
+		if enemy(at(kf+d[0], kr+d[1]), "n") {
+			return true
+		}
+	}
+	for i, d := range [][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}} {
+		slider := "rq"
+		if i >= 4 {
+			slider = "bq"
+		}
+		for n := 1; ; n++ {
+			ch := at(kf+d[0]*n, kr+d[1]*n)
+			if (n == 1 && enemy(ch, "k")) || enemy(ch, slider) {
+				return true
+			}
+			if ch != 0 {
+				break
+			}
+		}
+	}
+	return false
+}
+
+// Sound is a game event worth a sound effect.
+type Sound int
+
+const (
+	SoundNone Sound = iota
+	SoundMove
+	SoundCapture
+	SoundCheck
+	SoundOver
+	SoundLowTime
+)
+
+// MoveEvent classifies the change from state prev to cur. The first state
+// (nothing before it) and repeats of the same position are not events.
+func MoveEvent(prev, cur Msg) Sound {
+	if prev.FEN == "" {
+		return SoundNone
+	}
+	if prev.Status == "playing" && cur.Status != "playing" {
+		return SoundOver
+	}
+	if cur.FEN == prev.FEN {
+		return SoundNone
+	}
+	pb, err1 := ParsePlacement(prev.FEN)
+	cb, err2 := ParsePlacement(cur.FEN)
+	switch {
+	case err1 != nil || err2 != nil:
+		return SoundNone
+	case InCheck(cb, !strings.Contains(cur.FEN, " b")):
+		return SoundCheck
+	case count(cb) < count(pb):
+		return SoundCapture
+	}
+	return SoundMove
+}
+
+func count(b [64]byte) (n int) {
+	for _, ch := range b {
+		if ch != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// Captured is the square and piece that move uci takes on board prev,
+// including en passant.
+func Captured(prev [64]byte, uci string) (int, byte, bool) {
+	from, to := squareOf(uci[:2]), squareOf(uci[2:4])
+	if prev[to] != 0 {
+		return to, prev[to], true
+	}
+	if prev[from]|0x20 == 'p' && from&7 != to&7 { // diagonal pawn move to an empty square
+		sq := from&^7 | to&7
+		return sq, prev[sq], prev[sq] != 0
+	}
+	return 0, 0, false
+}
+
+// Ease maps animation time t in [0,1] to progress: a cubic ease-out, clamped.
+func Ease(t float32) float32 {
+	t = min(max(t, 0), 1)
+	u := 1 - t
+	return 1 - u*u*u
 }

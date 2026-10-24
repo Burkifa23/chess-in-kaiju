@@ -75,6 +75,12 @@ New-Item -ItemType Directory -Force $content | Out-Null
         ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $content $_.Name) }
 }
 Copy-Item -Force (Join-Path $root "source/Polycam auto shoot .glb") (Join-Path $content "board_scan.glb")
+# Sound effects are synthesized (client/kaiju/sound.go), not checked in.
+Push-Location $root
+try {
+    go run ./client/kaiju $content
+    if ($LASTEXITCODE -ne 0) { throw "sound generation failed" }
+} finally { Pop-Location }
 
 Write-Host "Built $out\chess-kaiju.exe"
 Write-Host "Run it from that folder (it reads game_content/ relative to the working directory):"

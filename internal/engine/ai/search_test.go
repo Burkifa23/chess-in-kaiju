@@ -131,3 +131,61 @@ func BenchmarkSearchDepth5(b *testing.B) {
 		s.Search(context.Background(), p, 5, nil)
 	}
 }
+
+// A mate found n plies below a node is stored relative to that node, so a
+// hit at a different ply still reports the true distance from the root.
+func TestTTMateScoresArePlyRelative(t *testing.T) {
+	if got := fromTT(toTT(mate-5, 3), 1); got != mate-3 {
+		t.Errorf("winning mate: got %d want %d", got, mate-3)
+	}
+	if got := fromTT(toTT(-mate+6, 4), 2); got != -mate+4 {
+		t.Errorf("losing mate: got %d want %d", got, -mate+4)
+	}
+	if got := fromTT(toTT(123, 7), 2); got != 123 {
+		t.Errorf("normal score changed: %d", got)
+	}
+}
+
+// Warm the TT on the position after Ra7, where mates sit one ply nearer the
+// root, then analyze the root itself: unadjusted hits would claim mate in 1.
+func TestMateDistanceSurvivesTTHitsAtOtherPlies(t *testing.T) {
+	s := NewSearcher()
+	s.Analyze(context.Background(), mustFEN(t, "7k/R7/8/8/8/8/8/1R4K1 b - - 1 1"), 6, nil)
+	r := s.Analyze(context.Background(), mustFEN(t, "7k/8/8/8/8/8/R7/1R4K1 w - - 0 1"), 4, nil)
+	if r.Mate != 2 {
+		t.Fatalf("mate in 2 reported as %+v", r)
+	}
+}
+
+// Null-move pruning and late-move reductions must reach depth 8 on kiwipete
+// in well under the 3.3M nodes plain alpha-beta needed for depth 7. Measured:
+// 1.18M with both, 3.7M without null move, 2.6M without reductions.
+func TestPruningReachesDeeperCheaper(t *testing.T) {
+	r := NewSearcher().Analyze(context.Background(), mustFEN(t, "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"), 8, nil)
+	if r.Depth != 8 || r.Nodes == 0 || r.Nodes > 1_800_000 {
+		t.Fatalf("depth %d in %d nodes", r.Depth, r.Nodes)
+	}
+}
+
+// Zugzwang is common in pawn endings, where passing would be better than
+// any real move, so null-move pruning must stay off there.
+func TestNullMoveSkippedWithoutPieces(t *testing.T) {
+	if canNull(mustFEN(t, "8/8/3k4/8/3K4/3P4/8/8 w - - 0 1")) {
+		t.Error("null move allowed in a king and pawn ending")
+	}
+	if !canNull(mustFEN(t, "8/8/3k4/8/3K4/3P4/8/6N1 w - - 0 1")) {
+		t.Error("null move refused with a knight on the board")
+	}
+}
+
+// Searchers are pooled: a finished game must not get a move left over from
+// another game's search.
+func TestNoMoveWhenGameOver(t *testing.T) {
+	s := NewSearcher()
+	s.Search(context.Background(), mustFEN(t, "4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1"), 3, nil)
+	for _, fen := range []string{"7k/6Q1/6K1/8/8/8/8/8 b - - 0 1", "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"} {
+		if m := s.Search(context.Background(), mustFEN(t, fen), 3, nil); m != 0 {
+			t.Errorf("%s: got %s, want no move", fen, m)
+		}
+	}
+}

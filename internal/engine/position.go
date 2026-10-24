@@ -47,6 +47,8 @@ func (p *Position) Side() Color                       { return p.side }
 func (p *Position) Halfmove() int                     { return p.halfmove }
 func (p *Position) Hash() uint64                      { return p.hash }
 func (p *Position) Bitboard(c Color, pc Piece) uint64 { return p.pieces[c][pc] }
+func (p *Position) Occupied() uint64                  { return p.occ[2] }
+func (p *Position) Pieces(c Color) uint64             { return p.occ[c] }
 
 // PieceAt returns the piece and color on sq, or NoPiece.
 func (p *Position) PieceAt(sq int) (Piece, Color) {

@@ -136,3 +136,59 @@ func TestFENAllocsOnce(t *testing.T) {
 }
 
 var sink string
+
+// GenerateCaptures must be exactly the legal captures and promotions.
+func TestGenerateCapturesMatchesLegalFilter(t *testing.T) {
+	var check func(p *Position, depth int)
+	check = func(p *Position, depth int) {
+		var all, caps MoveList
+		p.GenerateLegal(&all)
+		p.GenerateCaptures(&caps)
+		want := map[Move]bool{}
+		for _, m := range all.Moves() {
+			if m.IsCapture() || m.Promo() != NoPiece {
+				want[m] = true
+			}
+		}
+		if caps.Len() != len(want) {
+			t.Fatalf("%s: %d captures, want %d", p.FEN(), caps.Len(), len(want))
+		}
+		for _, m := range caps.Moves() {
+			if !want[m] {
+				t.Fatalf("%s: unexpected %s", p.FEN(), m)
+			}
+		}
+		if depth > 1 {
+			for _, m := range all.Moves() {
+				u := p.MakeMove(m)
+				check(p, depth-1)
+				p.UnmakeMove(m, u)
+			}
+		}
+	}
+	for _, tc := range perftCases {
+		p, _ := ParseFEN(tc.fen)
+		check(p, 3)
+	}
+}
+
+func TestGenerateCapturesNoAlloc(t *testing.T) {
+	p, _ := ParseFEN(perftCases[1].fen)
+	var ml MoveList
+	if n := testing.AllocsPerRun(100, func() { p.GenerateCaptures(&ml) }); n != 0 {
+		t.Fatalf("GenerateCaptures allocates %v per run", n)
+	}
+}
+
+func TestNullMoveRestores(t *testing.T) {
+	p, _ := ParseFEN("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3")
+	before := *p
+	u := p.MakeNullMove()
+	if p.Side() != Black || p.ep != NoSquare || p.halfmove != 0 || p.hash != p.computeHash() {
+		t.Fatalf("after null: side %d ep %d hash ok %v", p.Side(), p.ep, p.hash == p.computeHash())
+	}
+	p.UnmakeNullMove(u)
+	if *p != before {
+		t.Fatalf("unmake null gave %s", p.FEN())
+	}
+}

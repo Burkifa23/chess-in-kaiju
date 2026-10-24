@@ -213,6 +213,9 @@ func LowTime(prev, cur int64) bool { return prev >= 10000 && cur < 10000 }
 
 // GameOverText is the result panel's headline and reason.
 func GameOverText(status, result string) (head, reason string) {
+	if status == "aborted" { // the server shut down; the game is restored when it comes back
+		return "Game interrupted", "the server stopped; it resumes when you reconnect"
+	}
 	head = map[string]string{"1-0": "White wins", "0-1": "Black wins"}[result]
 	if head == "" {
 		head = "Draw"
@@ -220,7 +223,7 @@ func GameOverText(status, result string) (head, reason string) {
 	reason = map[string]string{
 		"timeout": "on time", "resign": "by resignation", "agreed": "by agreement",
 		"threefold": "threefold repetition", "fifty": "fifty-move rule",
-		"insufficient": "insufficient material", "aborted": "aborted",
+		"insufficient": "insufficient material",
 	}[status]
 	if reason == "" {
 		reason = status // checkmate, stalemate
@@ -309,7 +312,7 @@ func MoveEvent(prev, cur Msg) Sound {
 	switch {
 	case err1 != nil || err2 != nil:
 		return SoundNone
-	case InCheck(cb, !strings.Contains(cur.FEN, " b")):
+	case InCheck(cb, cur.Turn == 0):
 		return SoundCheck
 	case count(cb) < count(pb):
 		return SoundCapture

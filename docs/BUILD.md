@@ -195,7 +195,7 @@ Every button has a key:
 
 | key / mouse      | action                                    |
 |------------------|-------------------------------------------|
-| **1**–**5**      | menu: pick a time control                 |
+| **1**-**5**      | menu: pick a time control                 |
 | **A**            | menu: play against the AI (you are white) |
 | **P**            | menu: join the queue for a human opponent |
 | click, click     | select one of your pieces, then a green target square; a pawn reaching the last rank asks **Q**ueen, **R**ook, **B**ishop or k**N**ight |
@@ -262,5 +262,5 @@ for `PieceMesh` in `pieces.go`.
 | clicks select the wrong square (mirrored top-to-bottom) | the client passes `Mouse.Position()` to `TryPlaneHit` as Kaiju's editor does (see `input()` in `chess_game.go`); if your platform differs, flip Y there: `pos := mouse.Position(); pos.SetY(float32(g.host.Window.Height()) - pos.Y())` and pass `pos` |
 | `go: go.mod requires go >= 1.26` while building the server | you are inside `third_party/kaiju`; build the server from the repo root |
 | the client rejoins an old game you don't want | delete `bin/client/session.token` |
-| no sound, `no audio device` or `sound not loaded` in the client log | no audio output device, or `game_content/*.wav` missing: re-run the build script |
+| no sound, or `sound not loaded` in the client log | no audio output device, or `game_content/*.wav` missing: re-run the build script |
 | `board scan not loaded` in the client log | `game_content/board_scan.glb` is missing or not a GLB; re-run the build script |

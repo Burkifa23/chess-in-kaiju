@@ -349,6 +349,7 @@ func TestGameOverText(t *testing.T) {
 		{"resign", "1-0", "White wins", "by resignation"},
 		{"agreed", "1/2-1/2", "Draw", "by agreement"},
 		{"fifty", "1/2-1/2", "Draw", "fifty-move rule"},
+		{"aborted", "", "Game interrupted", "the server stopped; it resumes when you reconnect"},
 	} {
 		if h, r := GameOverText(c.status, c.result); h != c.head || r != c.reason {
 			t.Errorf("%s %s: got %q %q", c.status, c.result, h, r)
@@ -392,11 +393,17 @@ func TestMoveEvent(t *testing.T) {
 		{"R3k3/8/8/3p4/4P3/8/8/4K3 b - - 1 1", "a1a8", "playing", SoundCheck},
 		{"R3k3/8/8/3p4/4P3/8/8/4K3 b - - 1 1", "a1a8", "checkmate", SoundOver},
 		{"4k3/8/8/3p4/4P3/8/8/R3K3 w - - 0 1", "", "resign", SoundOver},
+		{"R3k3/8/8/3p4/4P3/8/8/4K3 b - - 1 1", "a1a8", "playing", SoundCheck},
 	} {
-		cur := Msg{FEN: c.fen, Last: c.last, Status: c.status}
+		cur := Msg{FEN: c.fen, Last: c.last, Status: c.status, Turn: 1}
 		if got := MoveEvent(start, cur); got != c.want {
 			t.Errorf("%s: got %v want %v", c.last, got, c.want)
 		}
+	}
+	// After ...b7b5 the en-passant field "b6" must not be read as "black to move".
+	ep := Msg{FEN: "4k3/8/8/1p6/8/8/8/2q1K3 w - b6 0 2", Last: "b7b5", Status: "playing", Turn: 0}
+	if got := MoveEvent(Msg{FEN: "4k3/1p6/8/8/8/8/8/2q1K3 b - - 0 1", Status: "playing"}, ep); got != SoundCheck {
+		t.Errorf("check after a b-pawn double step: got %v", got)
 	}
 	if MoveEvent(Msg{}, start) != SoundNone {
 		t.Error("the first state (start or reconnect) is not a move")

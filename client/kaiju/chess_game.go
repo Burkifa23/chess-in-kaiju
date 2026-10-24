@@ -235,11 +235,11 @@ func (g *Game) loadScan() {
 	e.Transform.SetScale(matrix.NewVec3(scanScale, scanScale, scanScale))
 }
 
-// loadSounds loads the synthesized WAVs; without audio the game is silent.
+// loadSounds loads the synthesized WAVs. ponytail: Kaiju hands out an Audio
+// even when the device failed to open, so a machine without sound just plays nothing.
 func (g *Game) loadSounds() {
 	g.sounds = map[Sound]*audio.AudioClip{}
 	if g.audio = g.host.Audio(); g.audio == nil {
-		slog.Warn("no audio device, playing silently")
 		return
 	}
 	for s, name := range soundFile {
@@ -316,28 +316,36 @@ func (g *Game) receive(m Msg) {
 			return
 		}
 		g.notice = m.Msg
+		if g.color == "" {
+			g.queued = "" // a refused queue request: back to the menu, with the error shown
+		}
 	case "state":
 		if m.Err != "" {
 			g.notice = m.Err
 		}
-		if m.FEN != g.state.FEN {
-			g.hint = ""
-		}
 		prev := g.state
+		moved := m.FEN != prev.FEN
+		if moved {
+			g.hint = ""
+			if m.Err == "" {
+				g.notice = "" // "draw offered", "press Resign again", ... are stale after a move
+			}
+		}
 		g.state, g.received = m, time.Now()
 		if ev := MoveEvent(prev, m); ev != SoundNone {
 			g.play(ev)
-			if ev != SoundOver && len(m.Last) >= 4 {
-				g.startAnim(prev, m.Last)
-			}
+		}
+		if moved && prev.FEN != "" && len(m.Last) >= 4 {
+			g.startAnim(prev, m.Last)
 		}
 		if m.Status != "playing" {
 			g.queued, g.over, g.notice = "", true, ""
 		}
-		if g.myTurn() {
-			g.sel.SetLegal(m.Legal)
-		} else {
+		switch {
+		case !g.myTurn():
 			g.sel.SetLegal(nil)
+		case moved || prev.Status != m.Status:
+			g.sel.SetLegal(m.Legal) // a same-position update (a draw offer) keeps the selection and picker
 		}
 		g.render()
 	}
@@ -505,6 +513,7 @@ func (g *Game) hud() {
 	if g.color == "black" {
 		mine = b
 	}
+	// ponytail: an increment can lift the clock back over 10 s, so the warning may sound again.
 	if g.inGame() && g.state.Status == "playing" && LowTime(g.mine, mine) {
 		g.play(SoundLowTime)
 	}
@@ -538,7 +547,8 @@ func (g *Game) hudData() HUDData {
 }
 
 // startAnim slides the piece that made move from its old square, and fades
-// out what it captured on board prev.
+// out what it captured on board prev. ponytail: in castling only the king
+// slides and the rook jumps; animate both if it looks wrong to anyone.
 func (g *Game) startAnim(prev Msg, move string) {
 	g.endAnim() // a reply can arrive mid-slide
 	g.anim = &anim{to: squareOf(move[2:4]), start: time.Now()}

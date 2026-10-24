@@ -122,3 +122,22 @@ func (p *Position) UnmakeMove(m Move, u Undo) {
 	}
 	p.castle, p.ep, p.halfmove, p.hash = u.castle, u.ep, u.halfmove, u.hash
 }
+
+// MakeNullMove passes the turn without moving, for null-move pruning.
+// Never call it while in check.
+func (p *Position) MakeNullMove() Undo {
+	u := Undo{p.castle, p.ep, p.halfmove, p.hash}
+	if p.ep != NoSquare {
+		p.hash ^= zobEP[p.ep&7]
+		p.ep = NoSquare
+	}
+	p.halfmove++
+	p.side ^= 1
+	p.hash ^= zobSide
+	return u
+}
+
+func (p *Position) UnmakeNullMove(u Undo) {
+	p.side ^= 1
+	p.castle, p.ep, p.halfmove, p.hash = u.castle, u.ep, u.halfmove, u.hash
+}

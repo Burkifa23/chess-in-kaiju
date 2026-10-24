@@ -179,3 +179,16 @@ func TestGenerateCapturesNoAlloc(t *testing.T) {
 		t.Fatalf("GenerateCaptures allocates %v per run", n)
 	}
 }
+
+func TestNullMoveRestores(t *testing.T) {
+	p, _ := ParseFEN("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3")
+	before := *p
+	u := p.MakeNullMove()
+	if p.Side() != Black || p.ep != NoSquare || p.hash != p.computeHash() {
+		t.Fatalf("after null: side %d ep %d hash ok %v", p.Side(), p.ep, p.hash == p.computeHash())
+	}
+	p.UnmakeNullMove(u)
+	if *p != before {
+		t.Fatalf("unmake null gave %s", p.FEN())
+	}
+}

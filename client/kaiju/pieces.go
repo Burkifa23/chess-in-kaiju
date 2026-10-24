@@ -25,22 +25,42 @@ func (m *Mesh) add(o Mesh) {
 
 // Lathe revolves profile, a list of (radius, height) points running from the
 // bottom of the axis out, up and back to the axis, around the y axis in segs
-// steps. Each profile segment is its own band of vertices, so the creases
-// between bands stay sharp; around the axis the normals are smooth.
+// steps. Each profile segment is its own band of vertices; where two segments
+// meet at a gentle bend (an arc) their normals are averaged so curves look
+// round, while sharper corners stay creased. Around the axis normals are smooth.
 func Lathe(profile [][2]float32, segs int) Mesh {
-	var m Mesh
-	for k := 0; k+1 < len(profile); k++ {
-		a, b := profile[k], profile[k+1]
-		dr, dy := b[0]-a[0], b[1]-a[1]
+	// Outward 2D normal of each segment: the profile runs counter-clockwise,
+	// so outward is to its right.
+	seg := make([][2]float32, len(profile)-1)
+	for k := range seg {
+		dr, dy := profile[k+1][0]-profile[k][0], profile[k+1][1]-profile[k][1]
 		l := float32(math.Hypot(float64(dr), float64(dy)))
-		nr, ny := dy/l, -dr/l // the profile runs counter-clockwise, so outward is to its right
+		seg[k] = [2]float32{dy / l, -dr / l}
+	}
+	// smooth is the normal at profile point k seen from segment s.
+	smooth := func(s, k int) [2]float32 {
+		o := s - 1 // the other segment at point k: before s at its start, after s at its end
+		if k > s {
+			o = s + 1
+		}
+		if o < 0 || o >= len(seg) || seg[s][0]*seg[o][0]+seg[s][1]*seg[o][1] < smoothCos {
+			return seg[s]
+		}
+		r, y := seg[s][0]+seg[o][0], seg[s][1]+seg[o][1]
+		l := float32(math.Hypot(float64(r), float64(y)))
+		return [2]float32{r / l, y / l}
+	}
+	var m Mesh
+	for k := range seg {
+		a, b := profile[k], profile[k+1]
 		base := uint32(len(m.Pos))
-		for _, p := range [][2]float32{a, b} {
+		for i, p := range [][2]float32{a, b} {
+			n := smooth(k, k+i)
 			for j := 0; j <= segs; j++ {
 				s, c := math.Sincos(2 * math.Pi * float64(j%segs) / float64(segs)) // j%segs: the seam matches exactly
 				cs, sn := float32(c), float32(s)
 				m.Pos = append(m.Pos, [3]float32{p[0] * cs, p[1], p[0] * sn})
-				m.Normal = append(m.Normal, [3]float32{nr * cs, ny, nr * sn})
+				m.Normal = append(m.Normal, [3]float32{n[0] * cs, n[1], n[0] * sn})
 			}
 		}
 		ring := uint32(segs + 1)
@@ -56,6 +76,9 @@ func Lathe(profile [][2]float32, segs int) Mesh {
 	}
 	return m
 }
+
+// smoothCos is the cosine of the largest bend Lathe smooths over: 40 degrees.
+var smoothCos = float32(math.Cos(40 * math.Pi / 180))
 
 // Extrude turns a counter-clockwise, simple polygon in the x-y plane into a
 // flat-shaded prism depth thick, centred on z=0.
@@ -158,7 +181,7 @@ const latheSegs = 32
 // pieceProfiles are (radius, height) outlines; a square is 1 unit wide.
 // Tune them by eye: they are the whole look of the set.
 var pieceProfiles = map[byte][][2]float32{
-	'p': join(base(0.3), [][2]float32{{0.13, 0.16}, {0.09, 0.3}, {0.16, 0.32}, {0.16, 0.34}, {0.08, 0.36}}, arc(0.45, 0.11, -50, 8)),
+	'p': join(base(0.3), [][2]float32{{0.13, 0.16}, {0.09, 0.3}, {0.16, 0.32}, {0.16, 0.34}, {0.08, 0.36}}, arc(0.45, 0.11, -50, 12)),
 	'r': join(base(0.32), [][2]float32{{0.2, 0.16}, {0.17, 0.5}, {0.24, 0.54}, {0.24, 0.7}, {0.17, 0.7}, {0.17, 0.64}, {0, 0.64}}),
 	'b': join(base(0.31), [][2]float32{{0.12, 0.2}, {0.09, 0.5}, {0.17, 0.53}, {0.09, 0.56}, {0.13, 0.64}, {0.12, 0.76}, {0.03, 0.86}, {0.05, 0.88}}, arc(0.9, 0.035, -30, 4)),
 	'q': join(base(0.33), [][2]float32{{0.15, 0.2}, {0.1, 0.6}, {0.2, 0.64}, {0.11, 0.68}, {0.14, 0.75}, {0.22, 0.92}, {0.18, 0.94}, {0.1, 0.9}, {0.06, 0.96}}, arc(1.01, 0.05, -60, 6)),

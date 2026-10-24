@@ -346,3 +346,12 @@ func Ease(t float32) float32 {
 	u := 1 - t
 	return 1 - u*u*u
 }
+
+// Views are the presets as the HUD shows them.
+func (m *Menu) Views() []Preset {
+	out := make([]Preset, len(m.Presets))
+	for i, p := range m.Presets {
+		out[i] = Preset{Label: p, Sel: i == m.Sel}
+	}
+	return out
+}

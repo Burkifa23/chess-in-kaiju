@@ -7,7 +7,7 @@ import (
 )
 
 func sub(a, b [3]float32) [3]float32 { return [3]float32{a[0] - b[0], a[1] - b[1], a[2] - b[2]} }
-func dot(a, b [3]float32) float32   { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2] }
+func dot(a, b [3]float32) float32    { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2] }
 func cross(a, b [3]float32) [3]float32 {
 	return [3]float32{a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]}
 }
@@ -117,4 +117,21 @@ func volume(m Mesh) (v float64) {
 		v += float64(dot(a, cross(b, c))) / 6
 	}
 	return v
+}
+
+func TestLatheSmoothsGentleBendsOnly(t *testing.T) {
+	// A ball (gentle bends) on a cylinder (a 90° crease at the rim).
+	m := Lathe(join([][2]float32{{0, 0}, {0.3, 0}, {0.3, 0.2}}, arc(0.4, 0.2, -60, 12)), 16)
+	checkSolid(t, "ball", m)
+	ring := 2 * 17 // vertices per band
+	// Across the arc (bands 3-14), band k's top ring and band k+1's bottom ring share a normal.
+	for k := 3; k < 14; k++ {
+		if a, b := m.Normal[k*ring+17], m.Normal[(k+1)*ring]; a != b {
+			t.Fatalf("band %d: %v vs %v, ball not smooth", k, a, b)
+		}
+	}
+	// At the bottom rim the floor faces down and the wall faces out.
+	if a, b := m.Normal[17], m.Normal[ring]; a == b {
+		t.Fatal("90° crease was smoothed")
+	}
 }

@@ -2,7 +2,7 @@
 
 // Chess in Kaiju client. This file only compiles inside the Kaiju engine
 // source tree (see scripts/build-client.ps1). Everything that can be tested
-// without a GPU lives in logic.go and netclient.go.
+// without a GPU lives in the other files (logic, hud, pieces, sound, netclient).
 package main
 
 import (
@@ -11,12 +11,18 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"kaijuengine.com/bootstrap"
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/assets"
+	"kaijuengine.com/engine/ui"
+	"kaijuengine.com/engine/ui/markup"
+	"kaijuengine.com/engine/ui/markup/document"
 	"kaijuengine.com/matrix"
+	"kaijuengine.com/platform/audio"
 	"kaijuengine.com/platform/hid"
 	"kaijuengine.com/registry/shader_data_registry"
 	"kaijuengine.com/rendering"
@@ -33,7 +39,11 @@ const (
 	scanRotY  = -90.0 // degrees: turns the scan's white side toward the camera
 )
 
-const gameContentPath = "game_content"
+const (
+	gameContentPath = "game_content"
+	animDuration    = 150 * time.Millisecond
+	startFEN        = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+)
 
 var (
 	lightSquare = matrix.NewColor(0.93, 0.85, 0.70, 1)
@@ -46,49 +56,54 @@ var (
 	blackPiece  = matrix.NewColor(0.13, 0.11, 0.10, 1)
 )
 
-// part is one primitive of a piece: a unit cube or a unit-diameter sphere,
-// scaled and lifted. ponytail: pieces are primitive stacks; swap in real
-// meshes once the scan is segmented into per-piece GLBs.
-type part struct {
-	sphere bool
-	y      float32
-	scale  matrix.Vec3
-}
-
-var pieceShapes = map[byte][]part{
-	'p': {{false, 0.15, matrix.NewVec3(0.5, 0.3, 0.5)}, {true, 0.45, matrix.NewVec3(0.4, 0.4, 0.4)}},
-	'n': {{false, 0.25, matrix.NewVec3(0.5, 0.5, 0.5)}, {false, 0.65, matrix.NewVec3(0.3, 0.35, 0.6)}},
-	'b': {{false, 0.35, matrix.NewVec3(0.45, 0.7, 0.45)}, {true, 0.85, matrix.NewVec3(0.36, 0.45, 0.36)}},
-	'r': {{false, 0.4, matrix.NewVec3(0.55, 0.8, 0.55)}},
-	'q': {{false, 0.45, matrix.NewVec3(0.5, 0.9, 0.5)}, {true, 1.0, matrix.NewVec3(0.5, 0.5, 0.5)}},
-	'k': {{false, 0.5, matrix.NewVec3(0.5, 1.0, 0.5)}, {false, 1.2, matrix.NewVec3(0.15, 0.4, 0.15)}},
-}
-
 type visual struct {
-	parts  []*engine.Entity
-	shapes []part
+	e  *engine.Entity
+	sd *shader_data_registry.ShaderDataStandard
+}
+
+// anim slides the piece that just moved to its square and fades the piece it took.
+type anim struct {
+	to         int // board square of the moved piece
+	fromX      float32
+	fromZ      float32
+	start      time.Time
+	ghost      *visual // the captured piece, nil if none
+	ghostColor matrix.Color
 }
 
 type Game struct {
 	host     *engine.Host
 	net      *Client
 	mat      *rendering.Material
+	matFade  *rendering.Material // transparent, for captured pieces fading out
 	tex      *rendering.Texture
 	cube     *rendering.Mesh
-	sphere   *rendering.Mesh
+	meshes   map[byte]*rendering.Mesh
 	squares  [64]*shader_data_registry.ShaderDataStandard
 	pool     map[byte][]*visual
+	ghosts   map[byte]*visual
+	at       [64]*visual // the visual standing on each board square, from render
+	anim     *anim
 	sel      Selector
-	color    string // "white", "black", or "" before a game starts
+	menu     Menu
+	color    string // "white", "black", or "" when not in a game
 	queued   string // mode we asked for, re-sent after a reconnect
-	tc       string
+	over     bool   // a game ended; the result panel shows until New game
 	state    Msg
 	received time.Time
 	notice   string
-	shown    string   // last window title, so SetTitle only runs on change
-	keys     chan int // key presses, from the input callback to update
-	hint     string   // best move from the last analysis, highlighted until the position changes
+	keys     chan int    // key presses, from the input callback to update
+	actions  chan string // HUD button clicks, from the UI threads to update
+	hint     string      // best move from the last analysis, highlighted until the position changes
 	resignAt time.Time
+
+	ui     ui.Manager
+	doc    *document.Document
+	hudKey string    // HUDData the document was built from, so it is rebuilt only on change
+	clocks [2]string // texts in the clock labels
+	mine   int64     // our clock last frame, for the low-time warning
+	audio  *audio.Audio
+	sounds map[Sound]*audio.AudioClip
 }
 
 func (Game) PluginRegistry() []reflect.Type { return nil }
@@ -99,28 +114,39 @@ func (Game) ContentDatabase() (assets.Database, error) {
 
 func (g *Game) Launch(host *engine.Host) {
 	g.host = host
-	g.pool = map[byte][]*visual{}
-	g.tc = envOr("KAIJU_CHESS_TC", "5+3")
+	g.pool, g.ghosts, g.meshes = map[byte][]*visual{}, map[byte]*visual{}, map[byte]*rendering.Mesh{}
+	g.menu = NewMenu(envOr("KAIJU_CHESS_TC", "5+3"))
 
 	var err error
 	if g.mat, err = host.MaterialCache().Material(assets.MaterialDefinitionBasic); err != nil {
 		panic("basic material missing: run scripts/build-client.ps1 so game_content is populated")
 	}
+	if g.matFade, err = host.MaterialCache().Material(assets.MaterialDefinitionBasicTransparent); err != nil {
+		g.matFade = g.mat // captured pieces then vanish at the end instead of fading
+	}
 	if g.tex, err = host.TextureCache().Texture(assets.TextureSquare, textures.TextureFilterLinear); err != nil {
 		panic("square texture missing: run scripts/build-client.ps1 so game_content is populated")
 	}
 	g.cube = rendering.NewMeshCube(host.MeshCache())
-	g.sphere = rendering.NewMeshSphere(host.MeshCache(), 0.5, 16, 16)
+	for _, p := range []byte("pnbrqk") {
+		m := PieceMesh(p)
+		mesh := host.MeshCache().Mesh("chess_piece_"+string(p), toVerts(m.Pos, m.Normal, nil), m.Index)
+		host.MeshCache().AddMesh(mesh)
+		g.meshes[p] = mesh
+	}
 
 	for sq := range 64 {
-		e := g.newEntity(g.cube, g.tex, &g.squares[sq])
+		e := g.newEntity(g.mat, g.cube, g.tex, &g.squares[sq])
 		x, z := SquareCenter(sq, false)
 		e.Transform.SetPosition(matrix.NewVec3(x, -0.05, z))
 		e.Transform.SetScale(matrix.NewVec3(SquareSize, 0.1, SquareSize))
 	}
 	g.loadScan()
+	g.loadSounds()
 
 	host.Cameras.Primary.Camera.SetPositionAndLookAt(matrix.NewVec3(0, 9, 9), matrix.NewVec3(0, 0, 0.5))
+	host.RunOnMainThread(func() { host.Window.SetTitle("Chess in Kaiju") })
+	g.ui.Init(host)
 
 	g.net = NewClient(envOr("KAIJU_CHESS_ADDR", "127.0.0.1:7777"))
 	g.net.TokenFile = "session.token" // so a restarted client rejoins its game
@@ -132,6 +158,7 @@ func (g *Game) Launch(host *engine.Host) {
 	// A tap shorter than a frame is stored as PressedAndReleased, which
 	// Keyboard.KeyDown never reports; the callback sees every press.
 	g.keys = make(chan int, 32)
+	g.actions = make(chan string, 8)
 	host.Window.Keyboard.AddKeyCallback(func(key int, st hid.KeyState) {
 		if st == hid.KeyStateDown || st == hid.KeyStatePressedAndReleased {
 			select {
@@ -141,17 +168,32 @@ func (g *Game) Launch(host *engine.Host) {
 		}
 	})
 	host.Updater.AddUpdate(g.update)
-	g.notice = "press A to play the AI, P to find a human opponent"
 	g.render()
 }
 
+func toVerts(pos, normal [][3]float32, uv [][2]float32) []rendering.Vertex {
+	verts := make([]rendering.Vertex, len(pos))
+	for i := range verts {
+		p, n := pos[i], normal[i]
+		verts[i] = rendering.Vertex{
+			Position: matrix.NewVec3(p[0], p[1], p[2]),
+			Normal:   matrix.NewVec3(n[0], n[1], n[2]),
+			Color:    matrix.ColorWhite(),
+		}
+		if uv != nil {
+			verts[i].UV0 = matrix.NewVec2(uv[i][0], uv[i][1])
+		}
+	}
+	return verts
+}
+
 // newEntity creates an entity drawn with mesh and a fresh colourable shader instance.
-func (g *Game) newEntity(mesh *rendering.Mesh, tex *rendering.Texture, sd **shader_data_registry.ShaderDataStandard) *engine.Entity {
+func (g *Game) newEntity(mat *rendering.Material, mesh *rendering.Mesh, tex *rendering.Texture, sd **shader_data_registry.ShaderDataStandard) *engine.Entity {
 	e := engine.NewEntity(g.host.WorkGroup())
 	data := shader_data_registry.Create("basic").(*shader_data_registry.ShaderDataStandard)
 	*sd = data
 	g.host.Drawings.AddDrawing(rendering.Drawing{
-		Material:   g.mat.CreateInstance([]*rendering.Texture{tex}),
+		Material:   mat.CreateInstance([]*rendering.Texture{tex}),
 		Mesh:       mesh,
 		ShaderData: data,
 		Transform:  &e.Transform,
@@ -175,16 +217,6 @@ func (g *Game) loadScan() {
 		slog.Warn("board scan not loaded", "file", scanFile, "err", err)
 		return
 	}
-	verts := make([]rendering.Vertex, len(scan.Pos))
-	for i := range verts {
-		p, n, uv := scan.Pos[i], scan.Normal[i], scan.UV[i]
-		verts[i] = rendering.Vertex{
-			Position: matrix.NewVec3(p[0], p[1], p[2]),
-			Normal:   matrix.NewVec3(n[0], n[1], n[2]),
-			UV0:      matrix.NewVec2(uv[0], uv[1]),
-			Color:    matrix.ColorWhite(),
-		}
-	}
 	tex := g.tex
 	if scan.BaseColor != nil {
 		if t, err := g.host.TextureCache().InsertImageTexture("board_scan_albedo", scan.BaseColor, textures.TextureFilterLinear); err == nil {
@@ -193,14 +225,39 @@ func (g *Game) loadScan() {
 			slog.Warn("scan texture not decoded", "err", err)
 		}
 	}
-	mesh := g.host.MeshCache().Mesh("board_scan", verts, scan.Index)
+	mesh := g.host.MeshCache().Mesh("board_scan", toVerts(scan.Pos, scan.Normal, scan.UV), scan.Index)
 	g.host.MeshCache().AddMesh(mesh)
 	var sd *shader_data_registry.ShaderDataStandard
-	e := g.newEntity(mesh, tex, &sd)
+	e := g.newEntity(g.mat, mesh, tex, &sd)
 	sd.Color = matrix.ColorWhite()
 	e.Transform.SetPosition(matrix.NewVec3(scanX, 0, scanZ))
 	e.Transform.SetRotation(matrix.NewVec3(0, scanRotY, 0))
 	e.Transform.SetScale(matrix.NewVec3(scanScale, scanScale, scanScale))
+}
+
+// loadSounds loads the synthesized WAVs; without audio the game is silent.
+func (g *Game) loadSounds() {
+	g.sounds = map[Sound]*audio.AudioClip{}
+	if g.audio = g.host.Audio(); g.audio == nil {
+		slog.Warn("no audio device, playing silently")
+		return
+	}
+	for s, name := range soundFile {
+		if name == "" {
+			continue
+		}
+		if clip, err := g.audio.LoadSound(g.host.AssetDatabase(), name); err == nil {
+			g.sounds[Sound(s)] = clip
+		} else {
+			slog.Warn("sound not loaded", "file", name, "err", err)
+		}
+	}
+}
+
+func (g *Game) play(s Sound) {
+	if clip := g.sounds[s]; clip != nil {
+		g.audio.Play(clip)
+	}
 }
 
 func (g *Game) update(float64) {
@@ -214,18 +271,17 @@ func (g *Game) update(float64) {
 		break
 	}
 	g.input()
-	if t := g.title(); t != g.shown {
-		g.shown = t
-		// Updates run on worker threads, and SetTitle (Win32 SetWindowText)
-		// waits on the window thread, which is itself waiting for the
-		// updates to finish: calling it here deadlocks. Hand it over.
-		g.host.RunOnMainThread(func() { g.host.Window.SetTitle(t) })
-	}
+	g.animate()
+	g.hud()
 }
+
+// inGame is true from "start" until the game ends.
+func (g *Game) inGame() bool { return g.color != "" && !g.over }
 
 // reset forgets the current game, e.g. when the server no longer has it.
 func (g *Game) reset(notice string) {
-	g.color, g.queued, g.state = "", "", Msg{}
+	g.endAnim()
+	g.color, g.queued, g.state, g.over, g.hint = "", "", Msg{}, false, ""
 	g.sel.SetLegal(nil)
 	g.notice = notice
 	g.render()
@@ -235,21 +291,17 @@ func (g *Game) receive(m Msg) {
 	switch m.T {
 	case "welcome":
 		g.notice = ""
-		if g.color == "" {
-			g.notice = "press A to play the AI, P to find a human opponent"
-		}
 		if g.queued != "" && g.color == "" { // reconnected while waiting in the queue
-			g.net.Send(Msg{T: "queue", Mode: g.queued, TC: g.tc})
-			g.notice = "waiting for an opponent..."
+			g.net.Send(Msg{T: "queue", Mode: g.queued, TC: g.menu.TC()})
 		}
 	case "session_lost":
-		g.reset("the server lost our game (restart?). A = AI, P = human")
+		g.reset("the server lost our game (restart?)")
 	case "offline":
 		g.notice = "connection lost, reconnecting..."
 	case "queued":
-		g.notice = "waiting for an opponent..."
+		g.notice = ""
 	case "start":
-		g.color, g.notice = m.Color, ""
+		g.color, g.notice, g.over, g.state = m.Color, "", false, Msg{}
 	case "analysis":
 		g.hint = m.UCI
 		if m.Mate != 0 {
@@ -260,7 +312,7 @@ func (g *Game) receive(m Msg) {
 		g.render()
 	case "error":
 		if m.Msg == "not in a game" {
-			g.reset("that game is over. A = AI, P = human")
+			g.reset("that game is over")
 			return
 		}
 		g.notice = m.Msg
@@ -271,10 +323,16 @@ func (g *Game) receive(m Msg) {
 		if m.FEN != g.state.FEN {
 			g.hint = ""
 		}
+		prev := g.state
 		g.state, g.received = m, time.Now()
+		if ev := MoveEvent(prev, m); ev != SoundNone {
+			g.play(ev)
+			if ev != SoundOver && len(m.Last) >= 4 {
+				g.startAnim(prev, m.Last)
+			}
+		}
 		if m.Status != "playing" {
-			g.color, g.queued = "", ""
-			g.notice = fmt.Sprintf("game over: %s (%s). A = AI, P = human", m.Status, m.Result)
+			g.queued, g.over, g.notice = "", true, ""
 		}
 		if g.myTurn() {
 			g.sel.SetLegal(m.Legal)
@@ -286,7 +344,7 @@ func (g *Game) receive(m Msg) {
 }
 
 func (g *Game) myTurn() bool {
-	return g.state.Status == "playing" && g.color == [2]string{"white", "black"}[g.state.Turn&1]
+	return g.inGame() && g.state.Status == "playing" && g.color == [2]string{"white", "black"}[g.state.Turn&1]
 }
 
 func (g *Game) input() {
@@ -298,10 +356,21 @@ func (g *Game) input() {
 			drained = true
 		}
 	}
+	clicked := false
+	for drained := false; !drained; {
+		select {
+		case a := <-g.actions:
+			g.action(a)
+			clicked = true
+		default:
+			drained = true
+		}
+	}
 	mouse := &g.host.Window.Mouse
 	// Act on release: a click shorter than a frame overwrites Press with
 	// Release before update sees it, but Release always lasts a frame.
-	if !mouse.Released(hid.MouseButtonLeft) || !g.myTurn() {
+	// A click on the HUD (its handler ran in this frame's UI update) is not a board click.
+	if !mouse.Released(hid.MouseButtonLeft) || clicked || !g.myTurn() || len(g.ui.Hovered()) > 0 {
 		return
 	}
 	// Same cursor convention as Kaiju's editor camera for a full-window view
@@ -320,39 +389,208 @@ func (g *Game) input() {
 	g.render()
 }
 
+// key maps a key press onto the HUD action it mirrors.
 func (g *Game) key(k int) {
-	switch {
-	case k == hid.KeyboardKeyA && g.color == "":
-		g.queue("ai")
-	case k == hid.KeyboardKeyP && g.color == "":
-		g.queue("pvp")
-	case k == hid.KeyboardKeyR && g.color != "":
+	if g.sel.Promoting() {
+		if p, ok := map[int]string{hid.KeyboardKeyQ: "promo_q", hid.KeyboardKeyR: "promo_r", hid.KeyboardKeyB: "promo_b", hid.KeyboardKeyN: "promo_n"}[k]; ok {
+			g.action(p)
+			return
+		}
+	}
+	if i := k - hid.KeyboardKey1; i >= 0 && i < len(g.menu.Presets) {
+		g.action("tc:" + g.menu.Presets[i])
+		return
+	}
+	if a, ok := map[int]string{hid.KeyboardKeyA: "ai", hid.KeyboardKeyP: "pvp", hid.KeyboardKeyR: "resign",
+		hid.KeyboardKeyD: "draw", hid.KeyboardKeyH: "hint", hid.KeyboardKeyN: "newgame"}[k]; ok {
+		g.action(a)
+	}
+}
+
+// action runs a HUD button (or its key). Actions that don't fit the screen are ignored.
+func (g *Game) action(a string) {
+	screen := ScreenFor(g.color, g.queued, g.over)
+	switch a {
+	case "ai", "pvp":
+		if screen == ScreenMenu || screen == ScreenOver {
+			g.queue(a)
+		}
+	case "newgame":
+		if screen == ScreenOver {
+			g.reset("")
+		}
+	case "resign":
+		if !g.inGame() {
+			return
+		}
 		if time.Since(g.resignAt) < 3*time.Second { // second press confirms
 			g.net.Send(Msg{T: "resign"})
 			g.resignAt = time.Time{}
 		} else {
 			g.resignAt = time.Now()
-			g.notice = "press R again within 3 s to resign"
+			g.notice = "press Resign again within 3 s to resign"
 		}
-	case k == hid.KeyboardKeyH && g.state.Status == "playing":
-		g.notice = "thinking..."
-		g.net.Send(Msg{T: "analyze", MS: 1500})
-	case k == hid.KeyboardKeyD && g.color != "":
+	case "hint":
+		if g.inGame() && g.state.Status == "playing" {
+			g.notice = "thinking..."
+			g.net.Send(Msg{T: "analyze", MS: 1500})
+		}
+	case "draw":
+		if !g.inGame() {
+			return
+		}
 		if g.state.DrawOffer != "" && g.state.DrawOffer != g.color {
 			g.net.Send(Msg{T: "draw_accept"})
 		} else {
 			g.net.Send(Msg{T: "draw_offer"})
+			g.notice = "draw offered"
+		}
+	case "promo_q", "promo_r", "promo_b", "promo_n":
+		if mv, ok := g.sel.Promote(a[len(a)-1]); ok {
+			g.net.Send(Msg{T: "move", UCI: mv})
+		}
+		g.render()
+	default:
+		if tc, ok := strings.CutPrefix(a, "tc:"); ok && screen == ScreenMenu {
+			g.menu.Select(slices.Index(g.menu.Presets, tc))
 		}
 	}
 }
 
 func (g *Game) queue(mode string) {
+	g.reset("")
 	g.queued = mode
-	g.notice = "joining..."
-	g.net.Send(Msg{T: "queue", Mode: mode, TC: g.tc})
+	g.net.Send(Msg{T: "queue", Mode: mode, TC: g.menu.TC()})
 }
 
 func (g *Game) flipped() bool { return g.color == "black" }
+
+// hud rebuilds the HUD document when what it shows changes, and keeps the
+// clock labels ticking in place (a rebuild per second could eat a click).
+func (g *Game) hud() {
+	d := g.hudData()
+	if key := fmt.Sprintf("%+v", d); key != g.hudKey {
+		g.hudKey = key
+		if g.doc != nil {
+			g.doc.Destroy()
+		}
+		funcs := map[string]func(*document.Element){} // a fresh map: Destroy clears it
+		for _, a := range hudActions {
+			funcs[a] = func(e *document.Element) {
+				act := a
+				if a == "tc" {
+					act = "tc:" + e.Attribute("data-tc")
+				}
+				select {
+				case g.actions <- act:
+				default:
+				}
+			}
+		}
+		g.doc = markup.DocumentFromHTMLString(&g.ui, hudHTML, "", d, funcs, nil)
+		g.clocks = [2]string{}
+	}
+	w, b := Clocks(g.state, time.Since(g.received))
+	for i, ms := range []int64{w, b} {
+		if t := ClockText(ms); t != g.clocks[i] {
+			if e, ok := g.doc.GetElementById([2]string{"wclock", "bclock"}[i]); ok {
+				if l := e.InnerLabel(); l != nil {
+					l.SetText(t)
+					g.clocks[i] = t
+				}
+			}
+		}
+	}
+	mine := w
+	if g.color == "black" {
+		mine = b
+	}
+	if g.inGame() && g.state.Status == "playing" && LowTime(g.mine, mine) {
+		g.play(SoundLowTime)
+	}
+	g.mine = mine
+}
+
+func (g *Game) hudData() HUDData {
+	s := g.state
+	d := HUDData{
+		Screen: ScreenFor(g.color, g.queued, g.over), Presets: g.menu.Views(), TC: g.menu.TC(),
+		You: g.color, WhiteToMove: s.Turn == 0, Last: s.Last, Notice: g.notice,
+		DrawOffered: g.inGame() && s.DrawOffer != "" && s.DrawOffer != g.color,
+		Promo:       g.sel.Promoting(),
+	}
+	switch {
+	case g.myTurn():
+		d.Turn = "your move"
+	case s.Turn == 1:
+		d.Turn = "black to move"
+	default:
+		d.Turn = "white to move"
+	}
+	if s.DelayMs > 0 {
+		d.Delay = fmt.Sprintf("%d s delay", s.DelayMs/1000)
+	}
+	if g.over {
+		d.Head, d.Reason = GameOverText(s.Status, s.Result)
+		d.Turn = "game over"
+	}
+	return d
+}
+
+// startAnim slides the piece that made move from its old square, and fades
+// out what it captured on board prev.
+func (g *Game) startAnim(prev Msg, move string) {
+	g.endAnim() // a reply can arrive mid-slide
+	g.anim = &anim{to: squareOf(move[2:4]), start: time.Now()}
+	g.anim.fromX, g.anim.fromZ = SquareCenter(squareOf(move[:2]), g.flipped())
+	pb, err := ParsePlacement(prev.FEN)
+	if err != nil {
+		return
+	}
+	if sq, ch, ok := Captured(pb, move); ok {
+		v := g.ghosts[ch]
+		if v == nil {
+			v = g.newVisual(g.matFade, ch)
+			g.ghosts[ch] = v
+		}
+		g.anim.ghost, g.anim.ghostColor = v, v.sd.Color
+		x, z := SquareCenter(sq, g.flipped())
+		v.e.Transform.SetPosition(matrix.NewVec3(x, 0, z))
+		v.e.Transform.SetScale(matrix.Vec3One())
+	}
+}
+
+// animate advances the running move animation, if any. render has already
+// put every piece on its final square; this pulls the mover back along its path.
+func (g *Game) animate() {
+	a := g.anim
+	if a == nil {
+		return
+	}
+	t := float32(time.Since(a.start)) / float32(animDuration)
+	if v := g.at[a.to]; v != nil {
+		x, z := SquareCenter(a.to, g.flipped())
+		e := Ease(t)
+		v.e.Transform.SetPosition(matrix.NewVec3(a.fromX+(x-a.fromX)*e, 0, a.fromZ+(z-a.fromZ)*e))
+	}
+	if a.ghost != nil {
+		c := a.ghostColor
+		c.SetA(max(1-t, 0))
+		a.ghost.sd.Color = c
+	}
+	if t >= 1 {
+		g.endAnim()
+	}
+}
+
+// endAnim drops the running animation, hiding its captured piece.
+func (g *Game) endAnim() {
+	if a := g.anim; a != nil && a.ghost != nil {
+		a.ghost.e.Transform.SetScale(matrix.Vec3Zero())
+		a.ghost.sd.Color = a.ghostColor
+	}
+	g.anim = nil
+}
 
 // render repaints squares and repositions pieces from the latest state.
 func (g *Game) render() {
@@ -363,13 +601,13 @@ func (g *Game) render() {
 	}
 	hint := map[int]bool{}
 	if len(g.hint) >= 4 {
-		hint[int(g.hint[1]-'1')*8+int(g.hint[0]-'a')] = true
-		hint[int(g.hint[3]-'1')*8+int(g.hint[2]-'a')] = true
+		hint[squareOf(g.hint[:2])] = true
+		hint[squareOf(g.hint[2:4])] = true
 	}
 	last := map[int]bool{}
 	if l := g.state.Last; len(l) >= 4 {
-		last[int(l[1]-'1')*8+int(l[0]-'a')] = true
-		last[int(l[3]-'1')*8+int(l[2]-'a')] = true
+		last[squareOf(l[:2])] = true
+		last[squareOf(l[2:4])] = true
 	}
 	for sq := range 64 {
 		// Squares are fixed in world space; with a flipped view the square
@@ -395,10 +633,15 @@ func (g *Game) render() {
 		g.squares[sq].Color = c
 	}
 
-	board, err := ParsePlacement(g.state.FEN)
-	if err != nil {
-		board, _ = ParsePlacement("8/8/8/8/8/8/8/8 w - - 0 1")
+	fen := g.state.FEN
+	if fen == "" {
+		fen = startFEN // the menu shows a set-up board
 	}
+	board, err := ParsePlacement(fen)
+	if err != nil {
+		board = [64]byte{}
+	}
+	g.at = [64]*visual{}
 	used := map[byte]int{}
 	for sq, ch := range board {
 		if ch == 0 {
@@ -406,87 +649,37 @@ func (g *Game) render() {
 		}
 		vs := g.pool[ch]
 		if used[ch] == len(vs) {
-			vs = append(vs, g.newVisual(ch))
+			vs = append(vs, g.newVisual(g.mat, ch))
 			g.pool[ch] = vs
 		}
 		v := vs[used[ch]]
 		used[ch]++
+		g.at[sq] = v
 		x, z := SquareCenter(sq, flip)
-		for i, e := range v.parts {
-			e.Transform.SetPosition(matrix.NewVec3(x, v.shapes[i].y, z))
-			e.Transform.SetScale(v.shapes[i].scale)
-		}
+		v.e.Transform.SetPosition(matrix.NewVec3(x, 0, z))
+		v.e.Transform.SetScale(matrix.Vec3One())
 	}
 	for ch, vs := range g.pool { // hide pieces no longer on the board
 		for _, v := range vs[used[ch]:] {
-			for _, e := range v.parts {
-				e.Transform.SetScale(matrix.Vec3Zero())
-			}
+			v.e.Transform.SetScale(matrix.Vec3Zero())
 		}
 	}
+	g.animate() // keep a running slide in place instead of snapping for a frame
 }
 
-func (g *Game) newVisual(ch byte) *visual {
+func (g *Game) newVisual(mat *rendering.Material, ch byte) *visual {
 	lower := ch | 0x20
 	col := whitePiece
 	if ch == lower {
 		col = blackPiece
 	}
-	v := &visual{shapes: pieceShapes[lower]}
-	for _, p := range v.shapes {
-		mesh := g.cube
-		if p.sphere {
-			mesh = g.sphere
-		}
-		var sd *shader_data_registry.ShaderDataStandard
-		e := g.newEntity(mesh, g.tex, &sd)
-		sd.Color = col
-		v.parts = append(v.parts, e)
+	v := &visual{}
+	v.e = g.newEntity(mat, g.meshes[lower], g.tex, &v.sd)
+	v.sd.Color = col
+	if lower == 'n' && ch != lower {
+		v.e.Transform.SetRotation(matrix.NewVec3(0, 180, 0)) // white knights face right, black left
 	}
 	return v
-}
-
-// title is the HUD. ponytail: window title instead of an in-game UI panel.
-func (g *Game) title() string {
-	s := g.state
-	if s.FEN == "" {
-		return "Chess in Kaiju | " + g.notice
-	}
-	w, b := s.WhiteMs, s.BlackMs
-	if s.Status == "playing" { // interpolate the running clock between server updates
-		el := max(time.Since(g.received).Milliseconds()-s.DelayMs, 0) // the delay is free
-		if s.Turn == 0 {
-			w = max(w-el, 0)
-		} else {
-			b = max(b-el, 0)
-		}
-	}
-	turn := "white to move"
-	if s.Turn == 1 {
-		turn = "black to move"
-	}
-	if g.myTurn() {
-		turn = "your move"
-	}
-	draw := ""
-	if s.DrawOffer != "" && s.DrawOffer != g.color {
-		draw = " | draw offered: D to accept"
-	}
-	delay := ""
-	if s.DelayMs > 0 {
-		delay = fmt.Sprintf(" (%ds delay)", s.DelayMs/1000)
-	}
-	return fmt.Sprintf("Chess in Kaiju | you: %s | white %s  black %s%s | %s%s | %s",
-		orDash(g.color), clock(w), clock(b), delay, turn, draw, g.notice)
-}
-
-func clock(ms int64) string { return fmt.Sprintf("%d:%02d", ms/60000, ms/1000%60) }
-
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
 }
 
 func envOr(k, def string) string {

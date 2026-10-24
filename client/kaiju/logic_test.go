@@ -364,11 +364,11 @@ func TestInCheck(t *testing.T) {
 	}{
 		{"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w", true, false},
 		{"rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w", true, true}, // fool's mate: queen on the diagonal
-		{"4k3/8/8/8/8/8/4R3/4K3 b", false, true},                          // rook on the file
-		{"4k3/4p3/8/8/8/8/4R3/4K3 b", false, false},                       // blocked
-		{"4k3/8/5N2/8/8/8/8/4K3 b", false, true},                          // knight
-		{"4k3/3P4/8/8/8/8/8/4K3 b", false, true},                          // white pawn attacks up
-		{"4k3/8/8/8/8/8/3p4/4K3 w", true, true},                           // black pawn attacks down
+		{"4k3/8/8/8/8/8/4R3/4K3 b", false, true},                           // rook on the file
+		{"4k3/4p3/8/8/8/8/4R3/4K3 b", false, false},                        // blocked
+		{"4k3/8/5N2/8/8/8/8/4K3 b", false, true},                           // knight
+		{"4k3/3P4/8/8/8/8/8/4K3 b", false, true},                           // white pawn attacks up
+		{"4k3/8/8/8/8/8/3p4/4K3 w", true, true},                            // black pawn attacks down
 		{"4k3/8/8/8/8/8/8/R3K3 b", false, false},
 	} {
 		b, err := ParsePlacement(c.fen)

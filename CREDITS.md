@@ -4,9 +4,6 @@
 
 `source/chess_pieces.glb`, the pieces on the play board of the desktop client.
 
-<!-- TODO(owner): confirm these against the Sketchfab page before release. They
-     are copied from the metadata embedded in the file itself (asset.extras). -->
-
 | | |
 |---|---|
 | Title   | Chess Pieces |
@@ -16,3 +13,8 @@
 
 Changes: the client recolours the piece bodies white and black and rescales the set
 to fit the board (`client/kaiju/pieces.go`, `GLBPieces`).
+
+## Kaiju Engine
+
+The desktop client is built on [Kaiju](https://github.com/KaijuEngine/kaiju) (MIT). Its licence and the
+licences of its dependencies ship in the release zip under `licenses/`.

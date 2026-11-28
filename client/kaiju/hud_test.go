@@ -127,3 +127,42 @@ func TestGameNoticeWraps(t *testing.T) {
 		t.Fatal("game notice is in a fixed-height line")
 	}
 }
+
+func TestHUDSpectating(t *testing.T) {
+	list := renderHUD(t, HUDData{Screen: ScreenWatch,
+		Live:  []GameRow{{ID: "g1", Text: LiveRowText(GameInfo{White: "alice", Black: "AI", TC: "5+3"})}},
+		Hosts: []GameRow{{ID: "0", Text: "den-pc (192.168.1.5:7777, 3+2)"}}})
+	for _, want := range []string{`onclick="watch" data-id="g1"`, "alice vs AI, 5+3", `onclick="watch_host" data-id="0"`, `onclick="refresh"`, `onclick="back"`} {
+		if !strings.Contains(list, want) {
+			t.Errorf("live list lacks %s", want)
+		}
+	}
+	watching := renderHUD(t, HUDData{Screen: ScreenSpectate, Watching: "alice vs bob, 5+3", Last: "e2e4"})
+	for _, want := range []string{"Watching alice vs bob, 5+3", `id="wclock"`, "e2e4", `onclick="back"`} {
+		if !strings.Contains(watching, want) {
+			t.Errorf("spectator view lacks %s", want)
+		}
+	}
+	for _, no := range []string{`onclick="resign"`, `onclick="draw"`, `onclick="hint"`, "You play"} {
+		if strings.Contains(watching, no) {
+			t.Errorf("a spectator must not get %s", no)
+		}
+	}
+	over := renderHUD(t, HUDData{Screen: ScreenOver, Watching: "alice vs bob, 5+3", Head: "White wins"})
+	if !strings.Contains(over, "Back to live games") || strings.Contains(over, `onclick="back"`) {
+		t.Errorf("spectator's result panel: %s", over)
+	}
+	m := NewMenu("5+3")
+	menu := renderHUD(t, HUDData{Screen: ScreenMenu, Presets: m.Views()})
+	for _, doc := range []string{list, watching, over, menu} {
+		for _, m := range regexp.MustCompile(`onclick="([^"]*)"`).FindAllStringSubmatch(doc, -1) {
+			if !strings.Contains(" "+strings.Join(hudActions, " ")+" ", " "+m[1]+" ") {
+				t.Errorf("unregistered handler %q", m[1])
+			}
+		}
+	}
+	if ScreenOf("spectate", "", "", false) != ScreenSpectate || ScreenOf("spectate", "", "", true) != ScreenOver ||
+		ScreenOf("watch", "", "", false) != ScreenWatch || BackView("spectate") != "watch" || BackView("watch") != "" {
+		t.Error("spectator screens/back navigation wrong")
+	}
+}

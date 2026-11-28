@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,7 +45,8 @@ type Server struct {
 	analyses chan struct{} // server-wide analysis budget, so hints can't starve AI games
 	closing  bool          // set by Wait: no new rooms during shutdown
 	rated    map[match.TimeControl]*ratedQueue
-	limits   limiter // login/register attempts
+	limits   limiter                          // login/register attempts
+	live     map[*match.Room]network.GameInfo // games in progress, for spectators
 }
 
 type session struct {
@@ -57,6 +59,7 @@ type session struct {
 	analyzing bool             // one analysis in flight per session
 	vsHuman   bool             // the current room's opponent is a person: no engine help
 	account   accounts.Player  // ID 0 = guest
+	watching  *match.Room      // the game this connection spectates, nil if none
 }
 
 func New(cfg Config) *Server {
@@ -69,6 +72,7 @@ func New(cfg Config) *Server {
 		analyses: make(chan struct{}, max(1, ai.SlotCap()/4)),
 		rated:    map[match.TimeControl]*ratedQueue{},
 		limits:   limiter{buckets: map[string]*bucket{}},
+		live:     map[*match.Room]network.GameInfo{},
 	}
 	if cfg.Accounts != nil {
 		// The recorder goes first: a finished game is in the database before
@@ -154,6 +158,15 @@ func (s *Server) handle(ctx context.Context, sess *session, p *network.Peer, m n
 	case "analyze":
 		s.analyze(ctx, sess, p, m)
 		return
+	case "live":
+		s.liveGames(p)
+		return
+	case "watch":
+		s.watch(sess, p, m.GameID)
+		return
+	case "unwatch":
+		s.unwatch(sess)
+		return
 	case "move":
 		kind = match.MoveAction
 	case "resign":
@@ -206,6 +219,7 @@ func (s *Server) queue(ctx context.Context, sess *session, p *network.Peer, m ne
 		p.Write(errMsg("rated games are player-vs-player, on a server with accounts"))
 		return
 	}
+	s.unwatch(sess) // a spectator who starts playing stops watching
 
 	s.mu.Lock()
 	switch {
@@ -291,6 +305,7 @@ func (s *Server) seatLocked(cfg match.Config, seats [2]*session) (*seated, error
 			g.peers[c], g.inboxes[c] = ss.peer, ss.states
 		}
 	}
+	s.addLiveLocked(room, cfg, seats)
 	s.rooms.Add(1) // under the lock that Wait takes, so shutdown can't miss this room
 	return g, nil
 }
@@ -324,6 +339,7 @@ func (s *Server) analyze(ctx context.Context, sess *session, p *network.Peer, m 
 	}
 	// Engine help against a person is cheating, whatever position is asked about.
 	cheating := sess.room != nil && !isDone(sess.room) && sess.vsHuman
+	cheating = cheating || sess.watching != nil && !isDone(sess.watching) // a spectator could relay it to a player
 	busy := sess.analyzing
 	if fen != "" && !busy && !cheating {
 		sess.analyzing = true
@@ -399,6 +415,84 @@ func (s *Server) analyze(ctx context.Context, sess *session, p *network.Peer, m 
 		}
 		p.Write(reply)
 	}()
+}
+
+// maxLive caps the live-games list so the reply stays one short message.
+const maxLive = 50
+
+// addLiveLocked lists a new room for spectators. Caller holds s.mu.
+func (s *Server) addLiveLocked(room *match.Room, cfg match.Config, seats [2]*session) {
+	var names [2]string
+	for c := range names {
+		switch {
+		case cfg.AI[c]:
+			names[c] = "AI"
+		case seats[c] != nil && seats[c].account.ID != 0:
+			names[c] = seats[c].account.Name
+		default:
+			names[c] = "guest"
+		}
+	}
+	tc := cfg.TC
+	desc := strconv.FormatFloat(tc.Base.Minutes(), 'f', -1, 64) + "+" + strconv.Itoa(int(tc.Inc.Seconds()))
+	if tc.Delay > 0 {
+		desc += "d" + strconv.Itoa(int(tc.Delay.Seconds()))
+	}
+	s.live[room] = network.GameInfo{ID: cfg.ID, White: names[0], Black: names[1], TC: desc, Rated: cfg.Rated}
+}
+
+// liveGames replies with the games in progress (at most maxLive).
+func (s *Server) liveGames(p *network.Peer) {
+	s.mu.Lock()
+	games := make([]network.GameInfo, 0, min(len(s.live), maxLive))
+	for _, gi := range s.live {
+		if len(games) == maxLive {
+			break
+		}
+		games = append(games, gi)
+	}
+	s.mu.Unlock()
+	slices.SortFunc(games, func(a, b network.GameInfo) int { return strings.Compare(a.ID, b.ID) }) // a stable order between refreshes
+	p.Write(network.Msg{T: "live", Games: games})
+}
+
+// watch makes sess a spectator of game id: it gets "watching" with the
+// players' names, then every state of that game until unwatch.
+func (s *Server) watch(sess *session, p *network.Peer, id string) {
+	s.unwatch(sess)
+	s.mu.Lock()
+	var room *match.Room
+	var info network.GameInfo
+	for r, gi := range s.live {
+		if gi.ID == id {
+			room, info = r, gi
+		}
+	}
+	busy, out := s.busy(sess), sess.states
+	if room != nil && !busy {
+		sess.watching = room
+	}
+	s.mu.Unlock()
+	switch {
+	case busy:
+		p.Write(errMsg("already queued or in a game"))
+	case room == nil:
+		p.Write(errMsg("that game is over"))
+	default:
+		p.Write(network.Msg{T: "watching", GameID: id, White: info.White, Black: info.Black, TC: info.TC})
+		room.Do(match.Action{Kind: match.Watch, Out: out})
+	}
+}
+
+// unwatch stops sess spectating, if it was.
+func (s *Server) unwatch(sess *session) {
+	s.mu.Lock()
+	room, out := sess.watching, sess.states
+	sess.watching = nil
+	s.mu.Unlock()
+	if room != nil {
+		room.Do(match.Action{Kind: match.Unwatch, Out: out})
+	}
 }
 
 // accountBusy reports whether another session of sess's account is waiting
@@ -479,6 +573,7 @@ func (s *Server) Restore(ctx context.Context, games []store.Game) int {
 				s.sessions[tok] = seats[c]
 			}
 		}
+		s.addLiveLocked(room, cfg, seats)
 		s.rooms.Add(1)
 		s.mu.Unlock()
 		s.run(ctx, room, seats)
@@ -489,6 +584,7 @@ func (s *Server) Restore(ctx context.Context, games []store.Game) int {
 func (s *Server) roomDone(room *match.Room, seats [2]*session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.live, room)
 	for _, sess := range seats {
 		if sess != nil && sess.room == room {
 			sess.room = nil
@@ -516,11 +612,15 @@ func (s *Server) detach(sess *session, states chan match.State) {
 	for _, q := range s.rated {
 		q.remove(sess)
 	}
-	room, seat := sess.room, sess.seat
+	room, seat, watched := sess.room, sess.seat, sess.watching
+	sess.watching = nil
 	if room == nil {
 		delete(s.sessions, sess.token)
 	}
 	s.mu.Unlock()
+	if watched != nil {
+		watched.Do(match.Action{Kind: match.Unwatch, Out: states})
+	}
 	if room != nil {
 		room.Do(match.Action{Kind: match.Leave, Seat: seat, Out: states})
 	}

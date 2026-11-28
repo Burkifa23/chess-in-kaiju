@@ -63,6 +63,17 @@ Docker's private ranges, which is safe because the server's ports are not publis
 Login rate limits depend on it: without the real addresses, all players would share one limit.
 If you run the server without Caddy, leave `-trusted-proxies` empty.
 
+## Without Caddy: plain TCP
+
+If ports 80 and 443 already belong to another site on the VPS, run the server alone on port 7777:
+
+```bash
+cd deploy && docker compose -f docker-compose.tcp.yml -p chess up -d --build
+```
+
+Players set `KAIJU_CHESS_ADDR=<vps-ip>:7777` (no `KAIJU_CHESS_TLS`). Nothing is encrypted, so logins
+travel in the clear: fine for a demo, not for real passwords. Other sites' containers are untouched.
+
 ## 5. Check the latency target
 
 The PRD's goal is a move round trip under **50 ms globally**. Measure it from a machine in another region:

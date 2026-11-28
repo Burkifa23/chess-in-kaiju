@@ -187,31 +187,31 @@ func LevelName(n int) string {
 type Screen int
 
 const (
-	ScreenMenu    Screen = iota // choose mode and time control
-	ScreenWaiting               // queued, no game yet
-	ScreenGame                  // clocks and game buttons
-	ScreenOver                  // result panel, until "New game"
-	ScreenLogin                 // name and password
-	ScreenHistory               // list of past games
-	ScreenReplay                // stepping through one past game
+	ScreenMenu     Screen = iota // choose mode and time control
+	ScreenWaiting                // queued, no game yet
+	ScreenGame                   // clocks and game buttons
+	ScreenOver                   // result panel, until "New game"
+	ScreenLogin                  // name and password
+	ScreenHistory                // list of past games
+	ScreenReplay                 // stepping through one past game
+	ScreenJoin                   // Wi-Fi games found, and an address box
+	ScreenWatch                  // live games to spectate
+	ScreenSpectate               // watching someone else's game
 )
 
 // ScreenOf is ScreenFor plus the menu's sub-views ("login", "history",
-// "replay"); a game in progress, or its result, always wins.
+// "replay", "join", "watch", "spectate"); a game in progress, or its result, always wins.
 func ScreenOf(view, color, queued string, over bool) Screen {
 	if s := ScreenFor(color, queued, over); s != ScreenMenu {
 		return s
 	}
-	return map[string]Screen{"login": ScreenLogin, "history": ScreenHistory, "replay": ScreenReplay}[view]
+	return map[string]Screen{"login": ScreenLogin, "history": ScreenHistory, "replay": ScreenReplay, "join": ScreenJoin, "watch": ScreenWatch, "spectate": ScreenSpectate}[view]
 }
 
 // BackView is where Back leads from a menu sub-view: a replay returns to
-// the history list, everything else to the main menu.
+// the history list, a watched game to the live list, everything else to the main menu.
 func BackView(view string) string {
-	if view == "replay" {
-		return "history"
-	}
-	return ""
+	return map[string]string{"replay": "history", "spectate": "watch"}[view]
 }
 
 // Replay steps through a finished game's positions (fens[0] = start).

@@ -5,7 +5,8 @@
 Dependencies only point downward:
 
 ```
-cmd/kaiju-server        main: flags, listeners, plugins, crash log, signal handling
+cmd/kaiju-server        main: flags and signal handling around server.Run
+server                  listeners, plugins, crash log; also run inside the desktop client
   └─ internal/app       sessions (reconnect tokens), matchmaking, analysis, room lifecycle, restore
        ├─ internal/network   TCP and WebSocket transports, JSON and CBOR codecs, heartbeat
        ├─ internal/store     append-only crash-recovery log
@@ -114,7 +115,7 @@ func (announcer) Ended(g match.GameView) {
 ```
 
 To use it:
-1. Add `_ "chessinkaiju/internal/plugin/myplugin"` to the imports in `cmd/kaiju-server/main.go`.
+1. Add `_ "chessinkaiju/internal/plugin/myplugin"` to the imports in `server/server.go`.
 2. Run with `-plugins announce`.
 
 Every hook is wrapped. A plugin that panics is logged and skipped, and a panicking
@@ -207,6 +208,9 @@ Every message has its kind in `"t"`.
 | `history` | `name?`, `page?` | finished games of a player (yourself if no name), 20 per page, newest first |
 | `game` | `game_id` | one finished game: PGN, names, start position and moves |
 | `leaderboard` | `page?` | players who have played rated games, best first, 20 per page |
+| `live` | | games in progress on this server (at most 50), for spectators |
+| `watch` | `game_id` | spectate a game from `live`: you get `watching`, then every `state` of that game (with no `legal` moves) until it ends or you `unwatch`. Refused while you are queued or playing; queueing stops it. A reconnect stops it, so send `watch` again. No `analyze` while watching a live game, since a spectator could pass hints to a player |
+| `unwatch` | | stop spectating |
 | `pong` | | reply to `ping` |
 
 **Server → client**
@@ -224,6 +228,8 @@ Every message has its kind in `"t"`.
 | `history` | `games`: `[{id, white, black, tc, result, termination, rated, ended}]` | |
 | `game` | `game_id`, `pgn`, `white`, `black`, `fen`, `moves`, `fens`, `result` | `moves` are UCI from `fen`. `fens` is the position after each ply (`fens[0]` is the start), so a replay just steps through it. Names are `""` for guests and the AI |
 | `leaderboard` | `players`: `[{name, rating, rd}]` | |
+| `live` | `games`: `[{id, white, black, tc, rated}]` | names are account names, `"guest"` or `"AI"` |
+| `watching` | `game_id`, `white`, `black`, `tc` | you now spectate that game; its `state`s follow |
 | `error` | `msg` | request refused. The connection stays open, except after a bad first message |
 
 `state` fields:

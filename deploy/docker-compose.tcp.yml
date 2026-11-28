@@ -1,0 +1,22 @@
+# Plain TCP, no Caddy: for a VPS whose ports 80/443 already belong to another
+# site. Players connect straight to the server:
+#   KAIJU_CHESS_ADDR=<vps-ip>:7777
+# ponytail: unencrypted, so logins cross the internet in the clear; fine for a
+# demo. For TLS use docker-compose.yml (needs ports 80/443 and a domain).
+#
+#   docker compose -f docker-compose.tcp.yml -p chess up -d --build
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 30s # time to finish writing the crash log and database
+    command: ["-ws-addr="] # desktop clients only; no browser WebSocket
+    volumes:
+      - chess-data:/data
+    ports:
+      - "7777:7777"
+
+volumes:
+  chess-data:

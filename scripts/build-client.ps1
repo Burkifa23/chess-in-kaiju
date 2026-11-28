@@ -7,8 +7,9 @@
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts/build-client.ps1 [-OutDir <folder>]
 #         -OutDir builds somewhere else, e.g. while a running client locks bin/client.
+#         -Gui hides the console window (for the shared zip; logs are then lost).
 
-param([string]$OutDir = "")
+param([string]$OutDir = "", [switch]$Gui)
 
 $ErrorActionPreference = "Stop"
 $root   = Split-Path -Parent $PSScriptRoot
@@ -31,6 +32,26 @@ if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
     throw "gcc not found. Install mingw64 and add its bin folder (e.g. C:\mingw64\bin) to PATH."
 }
 
+# Inside a OneDrive folder Go fails with a bare "cannot find package" for
+# Kaiju's own packages, so build from a mirror in TEMP. robocopy /MIR copies
+# only what changed, and also wipes leftovers from an interrupted build.
+$mirror = Join-Path $env:TEMP "chess-kaiju-src"
+robocopy $src $mirror /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "copying Kaiju to $mirror failed" }
+$src = $mirror
+
+# The client runs the game server in-process (chessinkaiju/server), so Kaiju's
+# module requires ours, read from a mirror for the same OneDrive reason. The
+# edits land only in the mirror's go.mod; the next /MIR puts Kaiju's back.
+$ours = Join-Path $env:TEMP "chess-src"
+robocopy $root $ours /MIR /XD third_party bin .claude .git data /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "copying the repo to $ours failed" }
+Push-Location $src
+try {
+    go mod edit -require "chessinkaiju@v0.0.0" -replace "chessinkaiju=$ours"
+    if ($LASTEXITCODE -ne 0) { throw "go mod edit failed" }
+} finally { Pop-Location }
+
 # 2. Overlay our client into Kaiju's src. main.test.go is Kaiju's demo game;
 #    it defines getGame() too, so it is moved aside while we build.
 $demo = Join-Path $src "main.test.go"
@@ -52,7 +73,9 @@ try {
     $env:CGO_ENABLED = "1"
     Push-Location $src
     try {
-        go build -tags kaiju -o (Join-Path $out "chess-kaiju.exe") .
+        $flags = @("-tags", "kaiju", "-mod=mod")  # -mod=mod: add our module's deps to the mirror's go.sum
+        if ($Gui) { $flags += "-ldflags=-H=windowsgui" }
+        go build @flags -o (Join-Path $out "chess-kaiju.exe") .
         if ($LASTEXITCODE -ne 0) { throw "go build failed" }
     } finally { Pop-Location }
 } finally {

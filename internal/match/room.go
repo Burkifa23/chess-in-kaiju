@@ -6,6 +6,7 @@ package match
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"chessinkaiju/internal/engine"
@@ -44,8 +45,10 @@ const (
 	Resign
 	OfferDraw
 	AcceptDraw
-	Join  // attach Out to Seat; the seat immediately gets the current state
-	Leave // detach Out from the seat if still attached; the clock keeps running
+	Join    // attach Out to Seat; the seat immediately gets the current state
+	Leave   // detach Out from the seat if still attached; the clock keeps running
+	Watch   // add Out as a spectator; it immediately gets the current state (Seat is ignored)
+	Unwatch // remove spectator Out
 )
 
 type Action struct {
@@ -83,6 +86,7 @@ type Room struct {
 	hashes    []uint64 // every position so far, current last
 	moves     []string // UCI history, for observers
 	out       [2]chan<- State
+	watchers  []chan<- State // spectators: every broadcast, never a rejected move
 	remaining [2]time.Duration
 	turnStart time.Time
 	last      string
@@ -214,6 +218,13 @@ func (r *Room) handle(a Action) {
 		if r.out[a.Seat] == a.Out { // a stale connection must not detach a newer one
 			r.out[a.Seat] = nil
 		}
+	case Watch:
+		r.watchers = append(r.watchers, a.Out)
+		s := r.snapshot()
+		s.Legal = nil
+		trySend(a.Out, s)
+	case Unwatch:
+		r.watchers = slices.DeleteFunc(r.watchers, func(w chan<- State) bool { return w == a.Out })
 	case MoveAction:
 		if a.Seat != r.pos.Side() {
 			r.reject(a.Seat, "not your turn")
@@ -417,6 +428,10 @@ func (r *Room) broadcast() {
 	s := r.snapshot()
 	r.send(engine.White, s)
 	r.send(engine.Black, s)
+	s.Legal = nil // spectators can't move
+	for _, w := range r.watchers {
+		trySend(w, s)
+	}
 }
 
 func (r *Room) reject(seat engine.Color, msg string) {
@@ -428,11 +443,14 @@ func (r *Room) reject(seat engine.Color, msg string) {
 // send never blocks the room. ponytail: a full buffer drops the update;
 // every state is a full snapshot, so the next one (or a rejoin) catches up.
 func (r *Room) send(seat engine.Color, s State) {
-	if r.out[seat] == nil {
-		return
+	if r.out[seat] != nil {
+		trySend(r.out[seat], s)
 	}
+}
+
+func trySend(out chan<- State, s State) {
 	select {
-	case r.out[seat] <- s:
+	case out <- s:
 	default:
 	}
 }

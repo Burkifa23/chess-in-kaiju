@@ -40,6 +40,15 @@ robocopy $src $mirror /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "copying Kaiju to $mirror failed" }
 $src = $mirror
 
+# Kaiju links -lXInput, which is XINPUT1_3.dll: a DirectX 2010 redistributable
+# DLL most PCs don't have, so the exe fails to start there. XInput9_1_0.dll
+# ships with every Windows since Vista and has XInputGetState, the only XInput
+# call Kaiju makes. Patched in the mirror only; /MIR restores it next build.
+$win = Join-Path $src "platform/windowing/window_windows.go"
+$code = [IO.File]::ReadAllText($win)
+if ($code -notmatch '-lXInput\b') { throw "Kaiju's XInput link flag moved; re-check $win" }
+[IO.File]::WriteAllText($win, ($code -replace '-lXInput\b', '-lxinput9_1_0'))
+
 # The client runs the game server in-process (chessinkaiju/server), so Kaiju's
 # module requires ours, read from a mirror for the same OneDrive reason. The
 # edits land only in the mirror's go.mod; the next /MIR puts Kaiju's back.
